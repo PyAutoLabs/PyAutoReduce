@@ -447,7 +447,7 @@ def _combine(ctx: _StageContext):
     return sci, header, wht, float(exptime) if exptime else 0.0
 
 
-def _noise(ctx: _StageContext, sci, wht, exptime: float) -> np.ndarray:
+def _noise(ctx: _StageContext, sci, wht, exptime: float, header=None) -> np.ndarray:
     drizzle_prov = ctx.record["drizzle"]
     if ctx.adapter.combine_backend == "jwst_image3":
         from astropy.io import fits
@@ -464,6 +464,8 @@ def _noise(ctx: _StageContext, sci, wht, exptime: float) -> np.ndarray:
             "exptime": float(exptime),
             **consistency,
         }
+    elif ctx.adapter.combine_backend == "astrodrizzle":
+        noise = _noise_astrodrizzle(ctx, sci, wht, exptime, header)
     else:
         noise = rms_mod.noise_map_from(
             sci,
@@ -479,6 +481,67 @@ def _noise(ctx: _StageContext, sci, wht, exptime: float) -> np.ndarray:
                 sci[np.isfinite(noise)]
             ),
         }
+    return noise
+
+
+_NOISE_RECIPES = {
+    "empirical": "sqrt(k^2/wht + max(sci,0)/exptime), k measured on blank sky",
+    "ivm": "sqrt(1/wht + max(sci,0)/exptime)",
+    "ivm_times_r": "R * sqrt(max(sci,0)/exptime + 1/wht)",
+}
+
+
+def _noise_astrodrizzle(ctx: _StageContext, sci, wht, exptime: float, header):
+    """
+    HST noise map under `TargetSpec.noise_calibration` (rms.py docstring).
+    The blank-sky measurement runs in every mode so the record always
+    carries it; only "empirical" uses k, and only "empirical" fails when the
+    field has too little clean sky.
+    """
+    from astropy.wcs import WCS
+
+    spec = ctx.spec
+    mode = spec.noise_calibration
+    casertano = ctx.record["drizzle"]["correlated_noise_factor"]
+
+    if header is None:
+        raise ValueError("the HST noise stage needs the mosaic header (target WCS)")
+    target_xy = WCS(header).world_to_pixel_values(spec.ra, spec.dec)
+    try:
+        blank_sky = rms_mod.measure_background_scale(
+            sci, wht, (float(target_xy[0]), float(target_xy[1])), spec.final_scale
+        )
+    except rms_mod.InsufficientBlankSkyError as exc:
+        if mode == "empirical":
+            raise
+        blank_sky = {"measurement_failed": str(exc)}
+
+    if mode == "empirical":
+        k, r_applied = blank_sky["background_scale"], 1.0
+    elif mode == "ivm":
+        k, r_applied = 1.0, 1.0
+    else:
+        k, r_applied = 1.0, casertano
+
+    noise = rms_mod.noise_map_from(
+        sci,
+        wht,
+        exptime=float(exptime),
+        correlated_noise_factor=r_applied,
+        background_scale=k,
+    )
+    ctx.record["noise"] = {
+        "recipe": _NOISE_RECIPES[mode],
+        "mode": mode,
+        "background_scale": k,
+        "correlated_noise_factor": r_applied,
+        "casertano_r_reference": casertano,
+        "exptime": float(exptime),
+        "empirical_background_rms": rms_mod.empirical_background_rms(
+            sci[np.isfinite(noise)]
+        ),
+        "blank_sky": blank_sky,
+    }
     return noise
 
 
@@ -851,7 +914,7 @@ def reduce_target(
     _ground_prepare(ctx)
     _inject(ctx)
     sci, header, wht, exptime = _combine(ctx)
-    noise = _noise(ctx, sci, wht, exptime)
+    noise = _noise(ctx, sci, wht, exptime, header)
     psf, psf_full = _psf(ctx, sci, header, noise)
     _package(ctx, sci, header, wht, noise, psf, psf_full)
     _package_frames(ctx)

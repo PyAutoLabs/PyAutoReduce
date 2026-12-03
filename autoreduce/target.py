@@ -42,6 +42,15 @@ class TargetSpec:
     final_pixfrac: float = 0.8
     final_kernel: str = "square"
 
+    # Noise-map calibration, HST AstroDrizzle path (design doc stage 4,
+    # autoreduce/noise/rms.py). "empirical" scales the weight-map term
+    # 1/sqrt(W) by k measured on the mosaic's blank sky (the 5 x 5 block-sum
+    # noise); it raises if the field has too little clean sky. "ivm" ships
+    # 1/sqrt(W) unscaled (k = 1). "ivm_times_r" is the pre-2026-12 recipe,
+    # R x sqrt(sci/t + 1/W), about 23% high on real ACS mosaics; kept so
+    # existing datasets stay re-derivable. JWST and Keck ignore this dial.
+    noise_calibration: str = "empirical"
+
     # DQ bits AstroDrizzle treats as GOOD (issue #65). None = use the
     # adapter's exposure-count-keyed table, which mirrors STScI's MDRIZTAB
     # reference files; an explicit value overrides it at every N. Set both
@@ -181,6 +190,11 @@ class TargetSpec:
                     f"{bits_name} must be a non-negative int bitmask or None "
                     f"(None = the adapter's MDRIZTAB-derived default): {bits!r}"
                 )
+        if self.noise_calibration not in ("empirical", "ivm", "ivm_times_r"):
+            raise ValueError(
+                "noise_calibration must be 'empirical', 'ivm' or 'ivm_times_r': "
+                f"{self.noise_calibration!r}"
+            )
         if self.cr_method not in ("driz_cr", "deepcr"):
             raise ValueError(
                 f"cr_method must be 'driz_cr' or 'deepcr': {self.cr_method!r}"

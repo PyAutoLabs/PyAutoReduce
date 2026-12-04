@@ -1,19 +1,43 @@
 """
 RMS noise-map construction (design doc stage 4).
 
-    sigma_i = R * sqrt( N_i / t_exp + 1 / W_i )
+HST AstroDrizzle path (``TargetSpec.noise_calibration``):
 
-with N_i the (sky-subtracted, floored-at-zero) source counts/s in pixel i,
-t_exp the total exposure time, W_i the IVM drizzle weight (inverse background
-variance), and R the Casertano et al. (2000) / DrizzlePac-handbook correction
-for the noise correlation the drizzle kernel introduces. The spike validated
-applying R: the legacy SLACS noise maps are consistent with it
-(parity appendix, docs/design/hst_acs_pipeline.md).
+    "empirical" (default)   sigma_i = sqrt( k^2 / W_i + max(N_i, 0) / t_exp )
+    "ivm"                   sigma_i = sqrt(       1 / W_i + max(N_i, 0) / t_exp )
+    "ivm_times_r"           sigma_i = R * sqrt(   1 / W_i + max(N_i, 0) / t_exp )
+
+with N_i the sky-subtracted source counts/s in pixel i, t_exp the total
+exposure time, W_i the IVM drizzle weight and R the Casertano et al. (2000)
+factor for the drizzle pixfrac and scale.
+
+``k`` (`measure_background_scale`) is measured on blank sky of the full
+mosaic: the ratio of the uncorrelated-equivalent noise from 5 x 5 block sums
+(``sigma_5``, the noise a chi-squared sees at the drizzle-correlation scale)
+to ``1/sqrt(W)``. It scales the background term only; the source Poisson
+term is already at the uncorrelated-equivalent level.
+
+Why not R x IVM (the pre-2026-12 recipe, kept as "ivm_times_r"): R converts a
+*measured* drizzled pixel scatter into the uncorrelated-equivalent noise, but
+``1/sqrt(W)`` is not that scatter. On three real ACS/WFC F814W mosaics
+(slacs0946+1006, slacs1430+4105, slacs0252+0039; pixfrac 0.8, R = 1.364)
+``1/sqrt(W)`` is already 1.21 to 1.27 x the blank-sky pixel RMS and
+``sigma_5`` is 1.37 to 1.39 x, so R x IVM sat about 23% above ``sigma_5`` and
+plain IVM about 11% below it (k = 1.08 to 1.15). Noise power keeps rising at
+10 and 20 px (background structure); that is recorded, not calibrated to.
+The earlier spike reading ("legacy applies R") is withdrawn; see the parity
+appendix of docs/design/hst_acs_pipeline.md.
 """
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
+
+NOISE_CALIBRATIONS = ("empirical", "ivm", "ivm_times_r")
+
+
+class InsufficientBlankSkyError(ValueError):
+    """Too few clean blank-sky blocks to measure the background scale k."""
 
 
 def casertano_r(pixfrac: float, scale_ratio: float) -> float:
@@ -45,9 +69,14 @@ def noise_map_from(
     wht: np.ndarray,
     exptime: float,
     correlated_noise_factor: float = 1.0,
+    background_scale: float = 1.0,
 ) -> np.ndarray:
     """
     Per-pixel RMS from a cps science mosaic and its IVM weight map.
+
+    ``background_scale`` (k) multiplies the background term ``1/sqrt(W)``
+    only; ``correlated_noise_factor`` (R) multiplies the whole RMS. The
+    HST modes use one or the other, never both (module docstring).
 
     Zero/negative/NaN weights are propagated as NaN; callers packaging a
     cutout must fail loudly if any land inside it (`assert_finite_within`),
@@ -61,9 +90,13 @@ def noise_map_from(
         raise ValueError(
             f"correlated-noise factor must be >= 1: {correlated_noise_factor}"
         )
+    if not np.isfinite(background_scale) or background_scale <= 0.0:
+        raise ValueError(
+            f"background scale must be positive and finite: {background_scale}"
+        )
 
     with np.errstate(divide="ignore", invalid="ignore"):
-        var_bkg = np.where(wht > 0.0, 1.0 / wht, np.nan)
+        var_bkg = np.where(wht > 0.0, background_scale**2 / wht, np.nan)
     var_src = np.clip(sci, 0.0, None) / exptime
     return correlated_noise_factor * np.sqrt(var_src + var_bkg)
 
@@ -202,3 +235,244 @@ def noise_map_from_error(
         "sky_over_err_floor": sky_rms / err_floor if err_floor > 0 else float("inf"),
     }
     return noise, consistency
+
+
+# ---------------------------------------------------------------------------
+# Empirical background scale (noise_calibration="empirical")
+# ---------------------------------------------------------------------------
+
+
+def blank_sky_mask(
+    sci: np.ndarray,
+    valid: np.ndarray,
+    n_sigma: float = 3.0,
+    smooth_sigma_pix: float = 1.5,
+    n_pixels: int = 8,
+    dilate_pix: int = 5,
+) -> np.ndarray:
+    """
+    True where a source (or an invalid pixel) is.
+
+    Segmentation of the mosaic smoothed by a Gaussian of ``smooth_sigma_pix``
+    (normalised convolution, so invalid pixels do not drag the smoothed sky
+    down), thresholded at ``n_sigma`` times the clipped sigma *of the
+    smoothed image*, then dilated by ``dilate_pix`` to swallow faint wings.
+
+    The threshold is set on the smoothed image's own noise, not a fixed
+    fraction of the raw-pixel sigma, because how much smoothing lowers the
+    noise depends on the drizzle correlation. A threshold that bites on
+    noise peaks masks the upward fluctuations and biases the blank-sky
+    variance low: on synthetic correlated noise with adjacent-pixel
+    correlation 0.48, thresholding at 0.75 x raw sigma masked 75% of blocks
+    and read k 6% low; 3 x smoothed sigma reads it within about 1% at
+    correlation 0.2 and 0.48, with and without injected faint galaxies.
+    """
+    from astropy.stats import sigma_clipped_stats
+    from photutils.segmentation import detect_sources
+    from scipy import ndimage
+
+    if not valid.any():
+        raise InsufficientBlankSkyError("mosaic has no valid pixels")
+    _, med, _ = sigma_clipped_stats(sci[valid], sigma=3.0, maxiters=10)
+    num = ndimage.gaussian_filter(
+        np.where(valid, sci - med, 0.0), smooth_sigma_pix, truncate=4.0
+    )
+    den = ndimage.gaussian_filter(valid.astype(float), smooth_sigma_pix, truncate=4.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        smoothed = np.where(den > 0.0, num / den, 0.0)
+    _, _, smoothed_std = sigma_clipped_stats(smoothed[valid], sigma=3.0, maxiters=10)
+    seg = detect_sources(smoothed, n_sigma * smoothed_std, n_pixels, mask=~valid)
+    sources = np.zeros(sci.shape, bool) if seg is None else seg.data > 0
+    if dilate_pix > 0:
+        sources = ndimage.binary_dilation(sources, iterations=dilate_pix)
+    return sources | ~valid
+
+
+def _tiles(a: np.ndarray, block: int) -> np.ndarray:
+    """(n_blocks, block, block) view-copy of the full blocks of a 2D array."""
+    ny = (a.shape[0] // block) * block
+    nx = (a.shape[1] // block) * block
+    return (
+        a[:ny, :nx]
+        .reshape(ny // block, block, nx // block, block)
+        .swapaxes(1, 2)
+        .reshape(-1, block, block)
+    )
+
+
+def _sum_variance(d: np.ndarray, n: int) -> np.ndarray:
+    """
+    Per block: variance of the n x n sums of a mean-subtracted block,
+    corrected for the one degree of freedom the block mean removed.
+    """
+    nb, block, _ = d.shape
+    kk = block // n
+    sums = d.reshape(nb, kk, n, kk, n).sum(axis=(2, 4))
+    return (sums**2).sum(axis=(1, 2)) / (kk * kk - 1)
+
+
+def _autocorrelation(d: np.ndarray, max_lag: int) -> np.ndarray:
+    """
+    Pooled autocovariance of mean-subtracted blocks for lags up to
+    ``max_lag`` in y and x; returns a (2L+1, 2L+1) array centred on lag 0.
+    """
+    _, block, _ = d.shape
+    size = 2 * max_lag + 1
+    cov = np.zeros((size, size))
+    for dy in range(0, max_lag + 1):
+        for dx in range(-max_lag, max_lag + 1):
+            if dy == 0 and dx < 0:
+                continue
+            if dx >= 0:
+                a = d[:, : block - dy, : block - dx]
+                b = d[:, dy:, dx:]
+            else:
+                a = d[:, : block - dy, -dx:]
+                b = d[:, dy:, : block + dx]
+            c = float(np.mean(a * b))
+            cov[max_lag + dy, max_lag + dx] = c
+            cov[max_lag - dy, max_lag - dx] = c
+    return cov
+
+
+def measure_background_scale(
+    sci: np.ndarray,
+    wht: np.ndarray,
+    target_xy: Tuple[float, float],
+    pixel_scale: float,
+    exclude_radius_arcsec: float = 6.0,
+    block: int = 20,
+    sum_size: int = 5,
+    min_blocks: int = 200,
+    max_weight_variation: float = 0.1,
+    min_depth_fraction: float = 0.8,
+    source_mask: Optional[np.ndarray] = None,
+) -> Dict:
+    """
+    Measure k, the scale that brings the weight-map noise ``1/sqrt(W)`` to
+    the measured blank-sky noise at the drizzle-correlation scale.
+
+    Blank sky: sources masked (`blank_sky_mask`, or ``source_mask`` if
+    given), plus a circle of ``exclude_radius_arcsec`` on the target. The
+    mosaic is tiled into ``block`` x ``block`` px blocks; a block is kept
+    only if it holds no masked pixel, its weight varies by at most
+    ``max_weight_variation`` (std / mean) and its median weight is at least
+    ``min_depth_fraction`` of the mosaic median (full depth).
+
+    Per kept block b, with S5 the variance of its ``sum_size`` x
+    ``sum_size`` sums (mean-subtracted, dof-corrected) and B the RMS of
+    ``1/sqrt(W)`` over the block:
+
+        k^2 = mean_b [ S5_b / (sum_size^2 * B_b^2) ]
+
+    pooled (a mean of variances) rather than a median of per-block ratios:
+    a 20 x 20 block holds only 16 sums of 5 x 5, and the median of so noisy
+    a ratio reads about 2% low.
+
+    Also returned (provenance and cross-checks, not used for k): pixel RMS,
+    ``sigma_5`` and ``sigma_10`` in data units, adjacent-pixel correlation,
+    and the correlation factor from the pooled blank-sky autocorrelation —
+    summed flat over lags within 3 px, and with the 5 x 5-sum triangle
+    weights (the like-for-like comparison with ``sigma_5 / pixel_std``).
+    Removing each block's mean biases every autocovariance lag by the same
+    amount (minus the variance of the block mean); that offset is measured
+    at lags 6 to 8 px, where the drizzle correlation is zero, and removed.
+
+    Raises `InsufficientBlankSkyError` if fewer than ``min_blocks`` blocks
+    survive.
+    """
+    if sci.shape != wht.shape:
+        raise ValueError(f"shape mismatch: sci {sci.shape} vs wht {wht.shape}")
+    if block % sum_size or block % 10 or block < 20:
+        raise ValueError(
+            f"block ({block}) must be a multiple of 10 (>= 20) and of sum_size ({sum_size})"
+        )
+    if pixel_scale <= 0.0:
+        raise ValueError(f"pixel_scale must be positive: {pixel_scale}")
+
+    sci = np.asarray(sci, dtype=float)
+    wht = np.asarray(wht, dtype=float)
+    valid = np.isfinite(sci) & np.isfinite(wht) & (wht > 0.0)
+    if source_mask is None:
+        masked = blank_sky_mask(sci, valid)
+    else:
+        masked = np.asarray(source_mask, bool) | ~valid
+
+    yy, xx = np.ogrid[: sci.shape[0], : sci.shape[1]]
+    cx, cy = target_xy
+    r_pix = exclude_radius_arcsec / pixel_scale
+    masked = masked | ((yy - cy) ** 2 + (xx - cx) ** 2 < r_pix**2)
+
+    any_masked = _tiles(masked, block).any(axis=(1, 2))
+    candidates = np.flatnonzero(~any_masked)
+    w_tiles = _tiles(wht, block)[candidates]
+    w_mean = w_tiles.mean(axis=(1, 2))
+    w_var = w_tiles.std(axis=(1, 2)) / w_mean
+    depth_ref = float(np.median(wht[valid]))
+    full_depth = np.median(w_tiles, axis=(1, 2)) >= min_depth_fraction * depth_ref
+    keep = (w_var <= max_weight_variation) & full_depth
+    n_blocks = int(keep.sum())
+    if n_blocks < min_blocks:
+        raise InsufficientBlankSkyError(
+            f"only {n_blocks} clean blank-sky blocks of {block} x {block} px "
+            f"(need {min_blocks}) to measure the background scale k; the "
+            f"field is too crowded or too small for noise_calibration="
+            f"'empirical'. Set noise_calibration='ivm' to ship the uncalibrated "
+            f"weight-map noise explicitly."
+        )
+
+    idx = candidates[keep]
+    s = _tiles(sci, block)[idx]
+    w = w_tiles[keep]
+    d = s - s.mean(axis=(1, 2), keepdims=True)
+    n_pix = block * block
+
+    bkg_rms = np.sqrt(np.mean(1.0 / w, axis=(1, 2)))
+    var_plain = (d**2).sum(axis=(1, 2)) / (n_pix - 1)
+    s5 = _sum_variance(d, sum_size)
+    s10 = _sum_variance(d, 10)
+
+    k = float(np.sqrt(np.mean(s5 / (sum_size**2 * bkg_rms**2))))
+    sigma_5 = float(np.sqrt(np.mean(s5)) / sum_size)
+    sigma_10 = float(np.sqrt(np.mean(s10)) / 10)
+    pixel_std = float(np.sqrt(np.mean(var_plain)))
+
+    from astropy.stats import sigma_clipped_stats
+
+    _, _, clipped = sigma_clipped_stats(s, sigma=3.0, maxiters=5, axis=(1, 2))
+    pixel_rms = float(np.median(clipped))
+
+    corr_x = float(np.median((d[:, :, :-1] * d[:, :, 1:]).mean(axis=(1, 2)) / var_plain))
+    corr_y = float(np.median((d[:, :-1, :] * d[:, 1:, :]).mean(axis=(1, 2)) / var_plain))
+
+    max_lag = 8
+    cov = _autocorrelation(d, max_lag)
+    lag = np.arange(-max_lag, max_lag + 1)
+    cheb = np.maximum(np.abs(lag)[:, None], np.abs(lag)[None, :])
+    baseline = float(cov[(cheb >= 6) & (cheb <= max_lag)].mean())
+    cov_c = cov - baseline
+    rho = cov_c / cov_c[max_lag, max_lag]
+    r_flat = float(np.sqrt(rho[cheb <= 3].sum()))
+    tri = np.clip(1.0 - np.abs(lag) / sum_size, 0.0, None)
+    r_tri = float(np.sqrt((rho * tri[:, None] * tri[None, :]).sum()))
+
+    return {
+        "background_scale": k,
+        "n_blocks": n_blocks,
+        "block_size_pix": block,
+        "sum_size_pix": sum_size,
+        "exclude_radius_arcsec": exclude_radius_arcsec,
+        "pixel_rms": pixel_rms,
+        "pixel_std": pixel_std,
+        "median_inv_sqrt_weight": float(np.median(1.0 / np.sqrt(w))),
+        "sigma_5": sigma_5,
+        "sigma_10": sigma_10,
+        "sigma_5_over_pixel_rms": sigma_5 / pixel_rms,
+        "sigma_10_over_pixel_rms": sigma_10 / pixel_rms,
+        "adjacent_corr_x": corr_x,
+        "adjacent_corr_y": corr_y,
+        "autocorr_r_flat_3pix": r_flat,
+        "autocorr_r_sum5_weighted": r_tri,
+        "sigma_5_over_pixel_std": sigma_5 / pixel_std,
+        "autocorr_baseline_over_variance": baseline / cov[max_lag, max_lag],
+    }

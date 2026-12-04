@@ -19,7 +19,7 @@ Per target, the pipeline emits the `al.Imaging.from_fits` product set:
 | File | Shape (default) | Content |
 |------|-----------------|---------|
 | `data.fits` | 281×281 (≈14″ at 0.05″/pix) | drizzled science cutout, WCS intact |
-| `noise_map.fits` | matches `data.fits` | per-pixel RMS (background + Poisson), correlated-noise corrected |
+| `noise_map.fits` | matches `data.fits` | per-pixel RMS (background + Poisson), background term calibrated to the measured blank-sky noise at the drizzle-correlation scale (stage 4) |
 | `psf.fits` | 21×21, odd | compact PSF kernel for convolution |
 | `psf_full.fits` | 61×61, odd | extended PSF (wings) for point-source work |
 | `reduction.json` | — | provenance: program/visit/exposure IDs, filter, zero-point, exposure time, pixel scale, drizzle parameters, PSF method + diagnostics, software versions |
@@ -217,17 +217,34 @@ sigma_i = sqrt( N_i / W_i + sigma_sky^2 )        # per pixel i
   Negative-fluctuation pixels floor the Poisson term at zero rather than
   producing NaNs — and the pipeline **crashes loudly** on NaN/zero weights
   inside the cutout rather than silently patching them.
-- **Correlated-noise correction.** Drizzling correlates neighbouring pixels;
-  a naive per-pixel RMS underestimates the noise a lens-model chi^2 sees. Apply
-  the DrizzlePac handbook / Casertano et al. (2000) scalar correction R
-  (function of pixfrac p and scale ratio s) to the RMS map, and record R in
-  `reduction.json`. Whether SLACS applied R is a parity-study question — if
-  the legacy noise maps are uncorrected, we ship the *corrected* map and
-  document the difference (deviate-when-lensing-requires cuts both ways).
+- **Correlated noise: calibrated, not assumed** (`TargetSpec.noise_calibration`,
+  2026-12). Drizzling correlates neighbouring pixels, so the per-pixel scatter
+  understates the noise a lens-model chi^2 sees. The level that matters is the
+  uncorrelated-equivalent noise at the drizzle-correlation scale, measured
+  directly as `sigma_5`: the standard deviation of 5 x 5 block sums / 5 on
+  blank sky. The default (`"empirical"`) ships
 
-**Validation.** Empirical noise in blank-sky patches of the mosaic must match
-the noise-map prediction; the data/noise relation in bright unsaturated pixels
-must show the Poisson slope.
+  ```
+  sigma_i = sqrt( k^2 / W_i + max(N_i, 0) / t_exp )
+  ```
+
+  with `k` = `sigma_5` / RMS of `1/sqrt(W)`, pooled over blank-sky blocks of
+  the full mosaic (sources masked, a 6″ circle on the target excluded,
+  near-uniform full-depth weight only; `measure_background_scale` in
+  `autoreduce/noise/rms.py`). `k` scales the background term only. Fewer than
+  200 clean 20 x 20 px blocks raises; `"ivm"` (k = 1) is the explicit opt-out.
+  `"ivm_times_r"` is the pre-2026-12 recipe, `R x sqrt(N/t + 1/W)` with R the
+  Casertano et al. (2000) factor, kept so existing datasets stay
+  re-derivable. **On real ACS/WFC F814W mosaics the R x IVM maps were about
+  23% high**: `1/sqrt(W)` already sits 1.21 to 1.27 x the pixel RMS, so R
+  double counts most of the correlation (parity appendix, 2026-12-03).
+  `reduction.json` `noise` records the mode, `k`, the blank-sky statistics,
+  the Casertano R as a reference and an autocorrelation cross-check.
+
+**Validation.** The shipped map's blank-sky level must equal `sigma_5` (the
+calibration does this by construction; the project check re-measures it);
+noise power at 10 and 20 px is recorded, not calibrated to; the data/noise
+relation in bright unsaturated pixels must show the Poisson slope.
 
 ## Stage 5 — PSF
 
@@ -397,8 +414,9 @@ compared against the legacy modeling dataset:
 | noise ratio (R *not* applied) | median **0.678** [0.597, 0.714] | our uncorrected noise is ~32% below legacy |
 | noise ratio × R (R = 1.364) | **0.924** ≈ data ratio | **legacy noise maps are consistent with the correlated-noise correction being applied** — after applying R, data and noise carry the same ~7% global scale offset, i.e. the noise *recipe* matches |
 
-Conclusions adopted into the design: `final_units='cps'` stands; stage 4
-**applies** the Casertano/DrizzlePac factor R as designed. The production
+Conclusions adopted into the design: `final_units='cps'` stands. (The
+reading that "legacy applies R, so stage 4 should" is withdrawn: see the
+2026-12-03 section below.) The production
 pipeline (proposal-filtered exposures, sub-pixel registration) lands at data
 ratio 0.941 / noise ratio 0.925 — the ~6% global flux scale vs the legacy
 dataset is **accepted as a documented difference** (decision 2026-07-08):
@@ -419,14 +437,72 @@ validation; a failed 0-second exposure was also being ingested). Doubled IVM
 weights suppress the computed noise by √2, which propagates through every
 noise row above. Re-measured on the corrected 3-exposure mosaic:
 data ratio **0.959** (the flux deficit shrinks to ~4%), noise ratio
-**1.309** (previous 0.925 × √2). The corrected map is internally consistent
-— blank-sky map/empirical-RMS = 1.45 vs applied R = 1.36 — so stage 4's
-recipe stands. The flipped implication is about the *legacy* maps: with the
-√2 artifact removed, legacy noise sits ≈ our **uncorrected** IVM noise,
-i.e. the legacy maps do **not** appear to carry the correlated-noise
-correction after all, and our chi²-faithful maps are ~30% above legacy by
-design. Formal re-baseline of the acceptance comparison is tracked in
-PyAutoMind (`research/pyautoreduce/acceptance_noise_rebaseline.md`).
+**1.309** (previous 0.925 × √2). That legacy noise sits close to our
+uncorrected IVM noise is confirmed below; the reading drawn from it here
+("our R x IVM maps are chi²-faithful, ~30% above legacy by design") is
+withdrawn: both it and the spike's "legacy applies R" compared map to map
+and never measured the noise itself on blank sky.
+
+## Parity appendix — noise level measured on real mosaics (2026-12-03)
+
+Science project `reduce_hst_f814w` (Session 1, PyAutoReduce 442813e):
+slacs0946+1006, slacs1430+4105, slacs0252+0039, program 10886, four ~525 s
+FLC exposures each (ACS-WFC-DITHER-BOX), pixfrac 0.8, 0.05″, R = 1.364.
+Blank sky of the full mosaic in 20 x 20 px blocks (sources masked, > 6″ from
+the lens, uniform weight; about 20,000 blocks per lens). `sigma_n` = std of
+n x n block sums / n.
+
+| Ratio to blank-sky pixel RMS | 0946 | 1430 | 0252 |
+|---|---|---|---|
+| `1/sqrt(W)` | 1.24 | 1.21 | 1.27 |
+| `sigma_5` | 1.39 | 1.39 | 1.37 |
+| `sigma_10` | 1.46 | 1.47 | 1.45 |
+| `sigma_20` (40 px blocks) | 1.55 | 1.60 | 1.56 |
+| shipped R x IVM map | 1.72 | 1.72 | 1.74 |
+| legacy map / legacy pixel RMS | 1.45 | 1.44 | 1.49 |
+
+Reading:
+
+- R describes the drizzle correlation: `sigma_5` / RMS = 1.37 to 1.39 against
+  R = 1.364.
+- `1/sqrt(W)` is not the pixel scatter (1.21 to 1.27 x it), so R x IVM double
+  counts most of the correlation: **the shipped maps were about 23% above
+  `sigma_5`**, and every chi² from them about 1.5 x too small. Plain IVM is
+  about 11% below `sigma_5`.
+- The rise past 5 px (1.45 at 10 px, 1.55 to 1.60 at 20 px) is background
+  structure (faint sources, sky, flat-field residuals), which a per-pixel noise
+  map should not absorb. It is recorded in `reduction.json`, not calibrated to.
+- Legacy noise / R-free IVM noise in a registered 0.5″ to 3″ annulus = 1.03
+  to 1.05 (sky-subtracted data agree to 0.993 to 1.004). The calibrated
+  (`"empirical"`) maps sit a few per cent above legacy.
+
+Decision (James, 2026-12-03): calibrate the weight-map noise to the measured
+`sigma_5` and record the scale (stage 4, `noise_calibration="empirical"`).
+Validation on the three lenses with the shipped estimator:
+
+| | 0946 | 1430 | 0252 |
+|---|---|---|---|
+| k | 1.134 | 1.167 | 1.099 |
+| clean 20 x 20 blocks | 28354 | 27609 | 29382 |
+| background term `k/sqrt(W)` / `sigma_5` | 0.990 | 0.990 | 0.990 |
+| full map / `sigma_5` | 1.003 | 1.021 | 1.000 |
+| `"ivm_times_r"` map / `sigma_5` | 1.23 | 1.23 | 1.27 |
+| calibrated / legacy noise, 0.5″ to 3″ annulus | 1.053 | 1.036 | 1.024 |
+| autocorrelation R, 5 x 5 triangle weights / (`sigma_5` / std) | 1.002 | 1.003 | 1.004 |
+| autocorrelation R, flat sum within 3 px / (`sigma_5` / RMS) | 1.074 | 1.071 | 1.071 |
+
+The full map sits up to 2% above `sigma_5` on blank sky because the mosaics keep a residual
+sky pedestal (blank-sky median 0.002 to 0.009 e-/s) that the source Poisson term counts as
+source flux; that is a sky-subtraction question, not a calibration one. The flat-sum
+autocorrelation reads 7% high because it weights the low plateau at 2 to 4 px (background
+structure, rho about 0.01 per lag) fully; the like-for-like triangle-weighted sum agrees with
+`sigma_5`. `"ivm_times_r"` reproduces the pre-2026-12 noise maps bit for bit, and `data.fits` is
+identical across the three modes.
+
+Not covered: the JWST path (`noise_map_from_error` still applies R x ERR;
+the same question applies, nothing measured), Keck, WFC3 (shares the
+AstroDrizzle path and so the empirical default; not yet measured on real
+WFC3 data), single-exposure datasets, multi-visit stacks.
 
 ## Per-exposure frame products (opt-in packaging mode)
 

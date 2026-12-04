@@ -41,8 +41,13 @@ def combine_provenance(
 ) -> Dict:
     """
     The provenance dict every combine backend records, assembled in the
-    canonical key order (kept stable — reduction.json is byte-compared by the
-    refactor witnesses). `head`/`tail` carry backend-specific extras.
+    canonical key order (kept stable: the 2026-07 refactor was proven
+    behaviour-preserving by byte-comparing reduction.json against a one-off
+    local baseline; no committed test does this). `correlated_noise_factor`
+    here is the Casertano R for the drizzle dials, recorded as a reference;
+    whether the noise map applies it is `noise.correlated_noise_factor`
+    (TargetSpec.noise_calibration). `head`/`tail` carry backend-specific
+    extras.
     """
     out = dict(head or {})
     out.update(

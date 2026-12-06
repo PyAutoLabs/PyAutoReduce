@@ -63,12 +63,12 @@ def solution(header):
 
 def main(ra, dec, direct_dir, hap_dir):
     direct = {
-        os.path.basename(p)[:9]: p
+        os.path.basename(p)[:8]: p
         for p in glob.glob(os.path.join(direct_dir, "**", "*_flc.fits"), recursive=True)
         if not os.path.basename(p).startswith("hst_")
     }
     hap = {
-        os.path.basename(p).split("_")[-2] + "q": p
+        os.path.basename(p).split("_")[-2][:8]: p
         for p in glob.glob(
             os.path.join(hap_dir, "**", "hst_*_flc.fits"), recursive=True
         )
@@ -142,6 +142,8 @@ def star_registration(ra, dec, direct_paths, hap_paths, roots, n_max=300):
     found = DAOStarFinder(fwhm=2.0, threshold=30 * std, peakmax=4.0e4)(
         np.where(ref_dq == 0, ref - med, 0.0)
     )
+    if found is None or len(found) == 0:
+        return {"n_sources_detected": 0, "chip": int(extver)}
     found.sort("flux", reverse=True)
     xy0 = np.array([found["xcentroid"], found["ycentroid"]]).T[:n_max]
 

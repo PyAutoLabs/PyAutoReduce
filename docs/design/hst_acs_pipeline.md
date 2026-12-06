@@ -531,7 +531,7 @@ correlation >= 0.9995) before taking ratios.
 | | 0946 | 1430 | 0252 | duplicated-input baseline (0008) |
 |---|---|---|---|---|
 | exposures (unique) | 4 | 4 | 4 | 3, each drizzled twice |
-| data, bright px median, 0.5″ to 3″, sky-subtracted | 1.000 | 1.001 | 1.001 | 0.941 (no sky subtraction) |
+| data, bright px median, 0.5″ to 3″, sky-subtracted | 1.000 | 1.001 | 1.001 | 0.941 duplicated; 0.959 on the 07-09 deduplicated re-run (no sky subtraction) |
 | data, r < 3″ aperture, sky-subtracted | 1.002 | 1.002 | 1.004 | |
 | data, r < 3″ aperture, no sky subtraction | 1.036 | 1.039 | 1.025 | |
 | data, r < 0.5″ aperture, no sky subtraction | 1.002 | 1.005 | 1.004 | |
@@ -542,15 +542,19 @@ correlation >= 0.9995) before taking ratios.
 
 Noise rows are medians over the 0.5″ to 3″ annulus. Reading:
 
-- **Photometry closes.** Once each image's own sky is subtracted, the data
-  agree to 0.2% to 0.4% in every aperture. The 6% deficit accepted on
-  2026-07-08 (0.941) came from the duplicated, neighbouring-pointing
-  slacs0008 input and does not reproduce. The no-sky-subtraction aperture
+- **Photometry closes on these three lenses.** Once each image's own sky is
+  subtracted, the data agree to within 0.4% in the tabulated apertures (the
+  r < 0.25″ core of 0946 differs by 0.7%). The slacs0008 deficit does not
+  reproduce here, but it is not explained either: duplication changes the
+  weights, not the e-/s flux, and the 07-09 deduplicated slacs0008 re-run still
+  read 0.959. slacs0008 was not re-reduced for this section. The no-sky-subtraction aperture
   excess (2.5% to 3.9% at 3″, under 0.5% in the core) is the additive sky
   pedestal the new mosaics keep (+0.004 to +0.017 e-/s against legacy +0.002
   to +0.008). That is a sky-subtraction difference, not a flux scale.
-- **The 2026-07-08 "documented ~6% global flux scale" decision is withdrawn**:
-  no scale difference remains to document.
+- **The 2026-07-08 "documented ~6% global flux scale" no longer describes the
+  pipeline**: on the three re-baselined lenses there is no scale difference.
+  The residual slacs0008 deficit (4% after dedupe) stays an open, per-target
+  question; re-reduce slacs0008 on `main` if it ever matters.
 - `(new - legacy) / sigma_legacy` scatters at 0.48 sigma in the annulus
   (consistent with two reductions of the same photons that differ by
   resampling and CR rejection, not by independent noise).
@@ -601,7 +605,8 @@ visit-level copies (`hst_<prop>_<visit>_..._flc.fits`), as PR #18 chose. The
 slacs1430 bug prompt proposed the opposite. Measured with
 `prototypes/hap_vs_direct_wcs.py` on the 12 exposures of the three lenses (HAP
 copies downloaded 2026-12-06). The SCI pixels are identical between families;
-only the WCS differs. Compact sources (23 to 44 per lens, > 30 sigma, target
+only the WCS differs (the script centroids on the direct-family pixels
+only, so the HAP pixels never enter). Compact sources (23 to 44 per lens, > 30 sigma, target
 chip) were detected on the first exposure, carried through each family's WCS
 into the other three and re-centroided there. The offsets below are the
 largest per-exposure median (measured - predicted), in native 0.05″ px; the
@@ -609,12 +614,12 @@ error is the standard error of the median:
 
 | | 0946 | 1430 | 0252 |
 |---|---|---|---|
-| direct WCS | `FIT_REL_GSC242` (RMS 41 mas, 22 matches) | `FIT_REL_GAIAeDR3` (7 / 6 mas, 12) | `FIT_REL_GSC242` (40 / 36 mas, 28) |
+| direct WCS | `FIT_REL_GSC242` (RMS 41 / 40 mas, 22 matches) | `FIT_REL_GAIAeDR3` (7 / 6 mas, 12) | `FIT_REL_GSC242` (40 / 36 mas, 28) |
 | HAP WCS | `FIT_SVM_GSC242` (39 / 41 mas, 22) | `FIT_SVM_GAIAeDR3` (3 / 3 mas, 6) | `FIT_SVM_GSC242` (33 / 36 mas, 25) |
-| absolute offset HAP vs direct at the target | 5 mas | 7 to 13 mas | 6 to 16 mas |
+| absolute offset HAP vs direct at the target | 4.5 to 5.6 mas | 7 to 13 mas | 6 to 16 mas |
 | relative spread of (HAP - direct) across the visit | 0.04 px | 0.14 px | 0.26 px |
-| source registration, direct WCS, worst exposure | 0.07 ± 0.15 px | 0.09 ± 0.03 px | 0.08 ± 0.05 px |
-| source registration, HAP WCS, worst exposure | 0.12 ± 0.15 px | 0.21 ± 0.03 px | 0.31 ± 0.04 px |
+| source registration, direct WCS, worst exposure | 0.08 ± 0.10 px | 0.09 ± 0.03 px | 0.08 ± 0.05 px |
+| source registration, HAP WCS, worst exposure | 0.12 ± 0.15 px | 0.21 ± 0.03 px | 0.31 ± 0.05 px |
 
 Reading: the two families agree on absolute astrometry to about 15 mas. That
 is irrelevant to lens modelling, which works in relative arcseconds. They do
@@ -622,7 +627,7 @@ not agree on relative alignment within a visit, and there the direct family
 is the better one. Its WCS registers the exposures to within the 0.1 px
 `alignment_tolerance_pix` on all three lenses. The HAP single-visit-mosaic
 WCS misplaces one or more exposures by 0.2 to 0.3 px on 1430 and 0252 (5 to
-8 sigma). Drizzling the HAP family would therefore need TweakReg on lenses
+10 sigma). Drizzling the HAP family would therefore need TweakReg on lenses
 where the direct family needs none. On 0946 the two cannot be told apart.
 The HAP solutions do carry smaller catalogue RMS on 1430 (Gaia eDR3, 6
 matches), which would matter only for absolute registration against another

@@ -604,9 +604,9 @@ keeps the direct calibration family (`<ipppssoot>_flc.fits`) and drops the HAP
 visit-level copies (`hst_<prop>_<visit>_..._flc.fits`), as PR #18 chose. The
 slacs1430 bug prompt proposed the opposite. Measured with
 `prototypes/hap_vs_direct_wcs.py` on the 12 exposures of the three lenses (HAP
-copies downloaded 2026-12-06). The SCI pixels are identical between families;
-only the WCS differs (the script centroids on the direct-family pixels
-only, so the HAP pixels never enter). Compact sources (23 to 44 per lens, > 30 sigma, target
+copies downloaded 2026-12-06). The script centroids on the direct-family
+pixels only, so the two families differ in the comparison only through their
+WCS. Compact sources (23 to 44 per lens, > 30 sigma, target
 chip) were detected on the first exposure, carried through each family's WCS
 into the other three and re-centroided there. The offsets below are the
 largest per-exposure median (measured - predicted), in native 0.05″ px; the

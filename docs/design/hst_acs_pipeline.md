@@ -79,6 +79,10 @@ times over (31 products deduping to 7 files for slacs0008-0004) and pull in
 neighbouring-pointing exposures. The acquire stage filters to direct
 calibration-level-2 observations and groups by proposal/visit before
 downloading; HAP products are used only on the explicit HAPCut path.
+Keeping the direct family over the HAP visit-level `_flc` copies of the same
+exposures is measured, not assumed: the direct WCS registers a visit's
+exposures to < 0.1 px where the HAP single-visit WCS is off by up to 0.3 px
+(parity appendix, 2026-12-06).
 
 ## Stage 2 — align
 
@@ -402,6 +406,11 @@ and one awkward system):
 
 ## Parity appendix — spike results (slacs0008-0004, 2026-07-08)
 
+> **Superseded as the acceptance baseline** by "Parity appendix — re-baseline on
+> deduplicated inputs (2026-12-06)" below: every row here was measured on
+> mosaics that drizzled each exposure twice. Kept as the record of what was
+> concluded at the time.
+
 First end-to-end run (`prototypes/slacs_f814w_spike.py`): 7 FLC exposures
 (program 10886, EXPTIME 3132s total) → CRDS sync → AstroDrizzle (0.05″/pix,
 north-up, IVM, pixfrac 0.8, square kernel, cps) → noise map → 281×281 cutout,
@@ -503,6 +512,125 @@ Not covered: the JWST path (`noise_map_from_error` still applies R x ERR;
 the same question applies, nothing measured), Keck, WFC3 (shares the
 AstroDrizzle path and so the empirical default; not yet measured on real
 WFC3 data), single-exposure datasets, multi-visit stacks.
+
+## Parity appendix — re-baseline on deduplicated inputs (2026-12-06)
+
+The acceptance-era numbers above (spike, issue #2 production run, 2026-07-09
+addendum) were measured on slacs0008-0004 mosaics that drizzled each exposure
+twice. This section replaces them as the acceptance baseline. Source: the
+`reduce_hst_f814w` science project (Session 1, 2026-12-03, PyAutoReduce
+442813e and the `"empirical"` noise mode of 52fe0f6). Each of the three lenses
+was reduced from MAST on the deduplicated acquire stage: 4 unique direct-family
+FLC exposures each, no `hst_*` HAP copies in `acquire.exposures`, nothing
+dropped by the usability screen. The legacy comparison (T4) registers the
+legacy cutout to the new frame (rot90, sub-pixel shift, central 101 x 101
+correlation >= 0.9995) before taking ratios.
+
+**Re-baselined parity table** (new / legacy):
+
+| | 0946 | 1430 | 0252 | duplicated-input baseline (0008) |
+|---|---|---|---|---|
+| exposures (unique) | 4 | 4 | 4 | 3, each drizzled twice |
+| data, bright px median, 0.5″ to 3″, sky-subtracted | 1.000 | 1.001 | 1.001 | 0.941 (no sky subtraction) |
+| data, r < 3″ aperture, sky-subtracted | 1.002 | 1.002 | 1.004 | |
+| data, r < 3″ aperture, no sky subtraction | 1.036 | 1.039 | 1.025 | |
+| data, r < 0.5″ aperture, no sky subtraction | 1.002 | 1.005 | 1.004 | |
+| noise, `"ivm_times_r"` (R = 1.364) | 1.325 | 1.329 | 1.305 | 0.925 (0.925 x √2 = 1.309 on the 07-09 re-run) |
+| noise, R-free IVM | 0.971 | 0.974 | 0.957 | 0.678 (spike, duplicated) |
+| noise, `"empirical"` (shipped default) | 1.053 | 1.036 | 1.024 | |
+| data (new - legacy) / legacy noise, std in the 0.5″ to 3″ annulus | 0.48 | 0.48 | 0.48 | |
+
+Noise rows are medians over the 0.5″ to 3″ annulus. Reading:
+
+- **Photometry closes.** Once each image's own sky is subtracted, the data
+  agree to 0.2% to 0.4% in every aperture. The 6% deficit accepted on
+  2026-07-08 (0.941) came from the duplicated, neighbouring-pointing
+  slacs0008 input and does not reproduce. The no-sky-subtraction aperture
+  excess (2.5% to 3.9% at 3″, under 0.5% in the core) is the additive sky
+  pedestal the new mosaics keep (+0.004 to +0.017 e-/s against legacy +0.002
+  to +0.008). That is a sky-subtraction difference, not a flux scale.
+- **The 2026-07-08 "documented ~6% global flux scale" decision is withdrawn**:
+  no scale difference remains to document.
+- `(new - legacy) / sigma_legacy` scatters at 0.48 sigma in the annulus
+  (consistent with two reductions of the same photons that differ by
+  resampling and CR rejection, not by independent noise).
+
+**Legacy-noise stance (settled).** The legacy SLACS noise maps are R-free.
+They sit at 1.03 to 1.05 x our uncorrected IVM noise (0.96 to 0.97 the other
+way round), not at R x IVM. The spike-era reading ("legacy applies R") came
+from √2-suppressed maps and is withdrawn. The 2026-07-09 follow-up reading
+("our R x IVM maps are chi²-faithful, about 30% above legacy by design") is
+also withdrawn: the 2026-12-03 blank-sky measurement shows R x IVM double
+counts the drizzle correlation and sits about 23% above `sigma_5`.
+
+- **Accepted product:** `noise_calibration="empirical"` (decision 2026-12-03),
+  which measures `sigma_5` on blank sky and lands 2% to 5% above legacy. It is
+  not 30% above legacy, so lens-model error bars from new reductions are
+  close to (slightly wider than) legacy fits, not 30% narrower.
+- **R-free compatibility mode:** already exposed as `noise_calibration="ivm"`
+  (k = 1), which reproduces legacy-level noise within 3% to 5%. No new mode is
+  needed. `"ivm_times_r"` stays only so pre-2026-12 datasets remain
+  re-derivable.
+- **Not settled here (by design):** whether the science changes. That is the
+  RAL wave 1 comparison in `reduce_hst_f814w` (`@empirical`, `@ivm_r`,
+  `@legacy_reseed` on these three lenses, submitted 2026-12-04). Its verdict
+  goes in this appendix when it lands.
+
+**Datasets needing regeneration.** Inventory of every `reduction.json` on the
+laptop (`Science/`, `Code/PyAutoLabs/{reduce,scratch}`, task worktrees) on
+2026-12-06, plus the issue history for products that no longer exist:
+
+| Product | Written | Inputs | Noise | Action |
+|---|---|---|---|---|
+| slacs0008-0004 spike and issue #2 production mosaics | 2026-07-08 | 3 exposures, each drizzled twice (plus a failed 0 s exposure in the spike) | R x IVM on √2-low weights | none on disk, none used for modelling; re-reduce on `main` if slacs0008 is needed |
+| slacs1430+4105, issue #17 | 2026-07-09 | 4 exposures, HAP family kept by a manual dedupe | R x IVM | none on disk; its model-parity leg (checkpointed fits, never finished, checkpoints gone) is superseded by RAL wave 1, which fits 1430 on the current reduction |
+| J0252+0039 F390W WFC3/UVIS, issue #4 | 2026-07-08 | pre-fix acquire | R x IVM | regenerated 2026-12-04 (`autoreduce_workspace/output/j0252+0039_f390w`: 8 unique direct exposures, `"empirical"`) |
+| `Science/dataset/PJ011646/{PJ011646_stdpsf_baseline, PJ011646_starred}` (WFC3/IR F160W) | 2026-07-13, 2026-07-14 | 5 unique direct FLT exposures (post-fix, no duplicates) | R x IVM with **R = 2.39** | **regenerate with `"empirical"`**: the stdpsf baseline is the modelling input of `complete/PJ011646_final`, whose noise is likely well above the measured level (WFC3/IR k not yet measured); its posteriors and subhalo evidences should be re-checked on a regenerated map before reuse |
+| `reduce_hst_f814w` `default`, `deepcr`, `bits0`, `noise_ivm_r` variants | 2026-12-03 | 4 unique direct exposures | R x IVM | keep: deliberate controls in the validation project (`@ivm_r` is a wave 1 arm) |
+| `reduce_hst_f814w` `noise_empirical`, `noise_ivm` variants | 2026-12-03 | 4 unique direct exposures | `"empirical"`, `"ivm"` | current |
+
+Exposure caches: the two live caches (`scratch/reduce_hst_f814w/cache`,
+`autoreduce_workspace/cache`) hold direct-family files only; neither
+`cache_manifest.json` lists an `hst_*` product. The July cache under
+`PyAutoReduce/scripts/` no longer exists, so no cached target still carries
+duplicates.
+
+**Direct vs HAP exposure family (settled: keep direct).** The acquire stage
+keeps the direct calibration family (`<ipppssoot>_flc.fits`) and drops the HAP
+visit-level copies (`hst_<prop>_<visit>_..._flc.fits`), as PR #18 chose. The
+slacs1430 bug prompt proposed the opposite. Measured with
+`prototypes/hap_vs_direct_wcs.py` on the 12 exposures of the three lenses (HAP
+copies downloaded 2026-12-06). The SCI pixels are identical between families;
+only the WCS differs. Compact sources (23 to 44 per lens, > 30 sigma, target
+chip) were detected on the first exposure, carried through each family's WCS
+into the other three and re-centroided there. The offsets below are the
+largest per-exposure median (measured - predicted), in native 0.05″ px; the
+error is the standard error of the median:
+
+| | 0946 | 1430 | 0252 |
+|---|---|---|---|
+| direct WCS | `FIT_REL_GSC242` (RMS 41 mas, 22 matches) | `FIT_REL_GAIAeDR3` (7 / 6 mas, 12) | `FIT_REL_GSC242` (40 / 36 mas, 28) |
+| HAP WCS | `FIT_SVM_GSC242` (39 / 41 mas, 22) | `FIT_SVM_GAIAeDR3` (3 / 3 mas, 6) | `FIT_SVM_GSC242` (33 / 36 mas, 25) |
+| absolute offset HAP vs direct at the target | 5 mas | 7 to 13 mas | 6 to 16 mas |
+| relative spread of (HAP - direct) across the visit | 0.04 px | 0.14 px | 0.26 px |
+| source registration, direct WCS, worst exposure | 0.07 ± 0.15 px | 0.09 ± 0.03 px | 0.08 ± 0.05 px |
+| source registration, HAP WCS, worst exposure | 0.12 ± 0.15 px | 0.21 ± 0.03 px | 0.31 ± 0.04 px |
+
+Reading: the two families agree on absolute astrometry to about 15 mas. That
+is irrelevant to lens modelling, which works in relative arcseconds. They do
+not agree on relative alignment within a visit, and there the direct family
+is the better one. Its WCS registers the exposures to within the 0.1 px
+`alignment_tolerance_pix` on all three lenses. The HAP single-visit-mosaic
+WCS misplaces one or more exposures by 0.2 to 0.3 px on 1430 and 0252 (5 to
+8 sigma). Drizzling the HAP family would therefore need TweakReg on lenses
+where the direct family needs none. On 0946 the two cannot be told apart.
+The HAP solutions do carry smaller catalogue RMS on 1430 (Gaia eDR3, 6
+matches), which would matter only for absolute registration against another
+facility. Even then, the cutout header's WCS can be tied to Gaia without
+drizzling the HAP copies. Caveat: the direct headers were read from the
+`reduce_hst_f814w` cache after AstroDrizzle had run on it. The active
+`WCSNAME` is MAST's solution, `align.tweakreg_run` is false, and AstroDrizzle
+does not rewrite the WCS by default, so this is MAST's direct-family WCS.
 
 ## Per-exposure frame products (opt-in packaging mode)
 

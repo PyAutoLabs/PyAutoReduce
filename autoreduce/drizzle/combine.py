@@ -34,7 +34,9 @@ def drizzle_kwargs_for(spec: TargetSpec, adapter: InstrumentAdapter, n_exposures
         preserve=False,
         build=False,
         clean=True,
-        final_scale=spec.final_scale,
+        # reduce_target resolves the scale up front; the fallback keeps this
+        # pure function right when it is handed an unresolved spec.
+        final_scale=spec.resolve_final_scale(adapter)[0].final_scale,
         final_pixfrac=spec.final_pixfrac,
         final_kernel=spec.final_kernel,
         # CR rejection needs >= 2 exposures; the single-exposure branch

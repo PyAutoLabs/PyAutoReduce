@@ -6,7 +6,7 @@ stage 0): re-running the pipeline on the same spec reproduces the dataset,
 modulo upstream reference-file updates, which `reduction.json` records.
 """
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -37,8 +37,15 @@ class TargetSpec:
 
     # Drizzle dials (design doc stage 3). pixfrac and kernel are deliberately
     # user-facing: published practice spans no-drizzle -> 0.6 -> 1.0, so the
-    # choice is configuration, never a buried default.
-    final_scale: float = 0.05  # arcsec / pix
+    # choice is configuration, never a buried default. final_scale
+    # (arcsec / pix) None = the instrument adapter's
+    # `recommended_final_scale` (0.05 ACS/WFC, 0.0396 WFC3/UVIS, 0.065
+    # WFC3/IR, 0.03 / 0.06 NIRCam SW / LW, 0.010 / 0.040 NIRC2 narrow /
+    # wide), resolved once at the start of `reduce_target`; reduction.json
+    # records the resolved value and whether it came from the adapter or
+    # the user. cutout_shape and the empirical-noise block sizes are in
+    # output pixels, so their angular size follows this scale.
+    final_scale: Optional[float] = None
     final_pixfrac: float = 0.8
     final_kernel: str = "square"
 
@@ -181,6 +188,11 @@ class TargetSpec:
             raise ValueError(f"ra out of range: {self.ra}")
         if not -90.0 <= self.dec <= 90.0:
             raise ValueError(f"dec out of range: {self.dec}")
+        if self.final_scale is not None and not self.final_scale > 0.0:
+            raise ValueError(
+                "final_scale must be a positive arcsec/pix or None "
+                f"(None = the instrument's recommended scale): {self.final_scale}"
+            )
         if not 0.0 < self.final_pixfrac <= 1.0:
             raise ValueError(f"final_pixfrac must be in (0, 1]: {self.final_pixfrac}")
         for bits_name in ("final_bits", "driz_sep_bits"):
@@ -264,6 +276,18 @@ class TargetSpec:
             if raw.get(key) is not None:
                 raw[key] = tuple(str(p) for p in raw[key])
         return cls(**raw)
+
+    def resolve_final_scale(self, adapter) -> Tuple["TargetSpec", str]:
+        """
+        This spec with `final_scale` made concrete, and where it came from.
+
+        Returns ``(spec, "user")`` unchanged when the scale was set
+        explicitly, else a copy carrying ``adapter.recommended_final_scale``
+        and ``"adapter"``.
+        """
+        if self.final_scale is not None:
+            return self, "user"
+        return replace(self, final_scale=adapter.recommended_final_scale), "adapter"
 
     def as_dict(self) -> dict:
         return asdict(self)

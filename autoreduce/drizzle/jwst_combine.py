@@ -26,6 +26,7 @@ def combine(
     output_dir: Path,
 ) -> Tuple[Path, Path, Dict]:
     """Run calwebb_image3; return (sci_path, wht_path, provenance_fragment)."""
+    spec = spec.resolve_final_scale(adapter)[0]  # None -> adapter's scale
     from astropy.io import fits
     from jwst.associations.asn_from_list import asn_from_list
     from jwst.associations.lib.rules_level3_base import DMS_Level3_Base

@@ -165,6 +165,7 @@ def package_keck_frame_products(
     psf_record: Dict,
 ) -> Dict:
     """Package every prepared NIRC2 frame; returns the provenance fragment."""
+    spec = spec.resolve_final_scale(adapter)[0]  # None -> adapter's scale
     from astropy.io import fits
     from astropy.wcs import WCS
     from scipy.ndimage import map_coordinates

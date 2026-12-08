@@ -77,6 +77,7 @@ def build_candidates(
     (highest peak fraction — a Strehl proxy); all epochs ride along as
     `candidates` for evidence-based selection during modelling.
     """
+    spec = spec.resolve_final_scale(adapter)[0]  # None -> adapter's scale
     from astropy.io import fits
 
     from ..drizzle import nirc2_combine

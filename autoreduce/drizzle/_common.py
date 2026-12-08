@@ -49,6 +49,7 @@ def combine_provenance(
     (TargetSpec.noise_calibration). `head`/`tail` carry backend-specific
     extras.
     """
+    spec = spec.resolve_final_scale(adapter)[0]  # None -> adapter's scale
     out = dict(head or {})
     out.update(
         {

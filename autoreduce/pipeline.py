@@ -59,6 +59,12 @@ class _StageContext:
     # the prepared PSF-star products the psf stage consumes.
     ground: Dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        # Every stage reads a concrete output scale; reduce_target has
+        # usually resolved it already (idempotent), this covers direct use.
+        if self.adapter.domain == "imaging":
+            self.spec = self.spec.resolve_final_scale(self.adapter)[0]
+
 
 def _acquire_koa(ctx: _StageContext) -> None:
     """
@@ -874,6 +880,11 @@ def reduce_target(
 ) -> Dict:
     """Run the full pipeline for one target; returns the provenance record."""
     adapter = instruments.get(spec.instrument)
+    final_scale_source = None
+    if adapter.domain == "imaging":
+        # One concrete output scale for every stage: an unset final_scale
+        # takes the adapter's recommendation, and reduction.json says which.
+        spec, final_scale_source = spec.resolve_final_scale(adapter)
     observatory = getattr(adapter, "observatory", None)
     # Fail before any download — unsupported combinations are loud design
     # boundaries, not silently-skipped options.
@@ -965,7 +976,11 @@ def reduce_target(
         cache=cache,
         out_dir=out_dir,
         work_dir=work_dir,
-        record={"target": spec.as_dict(), "instrument": adapter.key},
+        record={
+            "target": spec.as_dict(),
+            "instrument": adapter.key,
+            "final_scale_source": final_scale_source,
+        },
     )
 
     _acquire(ctx)

@@ -390,6 +390,7 @@ def package_frame_products(
     (HST driz_cr into the _flc DQ; JWST image3 outlier_detection into the
     _crf DQ). ``source_note`` describes the input family for the manifest.
     """
+    spec = spec.resolve_final_scale(adapter)[0]  # None -> adapter's scale
     from astropy.io import fits
 
     frames_dir = Path(out_dir) / "frames"

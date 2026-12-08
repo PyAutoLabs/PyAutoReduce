@@ -128,6 +128,7 @@ def combine(
     Combine prepared NIRC2 frames; return (sci_path, wht_path, provenance).
     Matches the backend seam of `drizzle.combine.combine`.
     """
+    spec = spec.resolve_final_scale(adapter)[0]  # None -> adapter's scale
     from astropy.io import fits
     from astropy.wcs import WCS
     from drizzle.resample import Drizzle

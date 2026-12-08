@@ -97,7 +97,7 @@ class TestEpsfLocalBackground:
     FWHM = 2.0
     PEDESTAL = 0.05
 
-    def _field(self, n_galaxies=0):
+    def _field(self, n_galaxies=0, n_stars=25, fwhm_scatter=0.0):
         from astropy.table import Table
 
         shape = (600, 600)
@@ -105,9 +105,11 @@ class TestEpsfLocalBackground:
         sci = np.full(shape, self.PEDESTAL) + rng.normal(0.0, 1e-4, shape)
         grid = [(x, y) for y in range(60, 560, 100) for x in range(60, 560, 100)]
         xs, ys = [], []
-        for i, (x, y) in enumerate(grid):
+        for i, (x, y) in enumerate(grid[:n_stars]):
             x0, y0 = x + rng.uniform(-0.5, 0.5), y + rng.uniform(-0.5, 0.5)
-            width = 2.2 * self.FWHM if i < n_galaxies else self.FWHM
+            width = self.FWHM * (1.0 + fwhm_scatter * rng.standard_normal())
+            if i < n_galaxies:
+                width = 2.2 * self.FWHM
             sci += _moffat(shape, x0, y0, width, flux=50.0)
             xs.append(x0)
             ys.append(y0)
@@ -130,9 +132,17 @@ class TestEpsfLocalBackground:
     def test_extended_sources_rejected(self):
         sci, stars = self._field(n_galaxies=6)
         _, _, diag = build_epsf(sci, stars, (21, 21), (61, 61))
+        assert diag["stellar_size_cut"]["applied"]
         assert diag["stellar_size_cut"]["n_rejected"] == 6
         assert diag["n_stars_used"] <= 19
         assert diag["fwhm_pix"] == pytest.approx(self.FWHM, rel=0.05)
+
+    def test_pure_stars_with_scatter_not_cut_near_min_stars(self):
+        # 10 genuine stars with 10 % FWHM scatter: none is an extended source,
+        # so the purity cut must not push the field under MIN_STARS.
+        sci, stars = self._field(n_stars=10, fwhm_scatter=0.10)
+        _, _, diag = build_epsf(sci, stars, (21, 21), (61, 61))
+        assert diag["stellar_size_cut"]["n_rejected"] == 0
 
 
 class TestTierFailuresAreLoud:

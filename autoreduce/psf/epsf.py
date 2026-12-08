@@ -76,8 +76,9 @@ def build_epsf(
     # The stamps still carry the mosaic's local sky pedestal (star finding
     # subtracts a global median for detection only). Left in, it enters the
     # ePSF and normalise_kernel divides by a sum that is mostly pedestal
-    # (PyAutoReduce#98). The annulus lies outside the extended kernel, so no
-    # kernel pixel is used to estimate the level it is corrected by.
+    # (PyAutoReduce#98). The annulus starts at the extended kernel's
+    # half-width, so only its corners (and the far wing) overlap it; the
+    # sigma clip limits what bright wings add to the level.
     annulus = (max(psf_full_shape) // 2 + 1, size // 2)
     stars, levels = subtract_local_background(stars, *annulus)
 
@@ -131,7 +132,9 @@ def subtract_local_background(stars, r_in: float, r_out: float, min_pixels: int 
     ``r_in <= r < r_out`` from the star's cutout centre; clipping rejects
     neighbouring sources in the annulus. Each star is rebuilt from the
     subtracted stamp so photutils' flux estimate is also pedestal-free.
-    Stars with fewer than ``min_pixels`` usable annulus pixels are dropped.
+    The initial flux is the sum inside ``r_in`` (less noisy than the whole
+    stamp). Stars with fewer than ``min_pixels`` usable annulus pixels, or a
+    non-positive flux, are dropped.
 
     Returns ``(EPSFStars, levels)``.
     """
@@ -148,10 +151,18 @@ def subtract_local_background(stars, r_in: float, r_out: float, min_pixels: int 
         if ring.size < min_pixels:
             continue
         _, level, _ = sigma_clipped_stats(ring, sigma=3.0)
+        sub = data - level
+        # photutils would estimate the initial flux over the whole stamp,
+        # which for a faint star is noise-dominated (even non-positive); the
+        # disc inside the annulus carries the star with far less noise.
+        flux = float(np.nansum(sub[r < r_in]))
+        if not np.isfinite(flux) or flux <= 0.0:
+            continue
         kept.append(
             EPSFStar(
-                data - level,
+                sub,
                 weights=star.weights,
+                flux=flux,
                 cutout_center=star.cutout_center,
                 origin=star.origin,
                 wcs_large=star.wcs_large,
@@ -169,19 +180,27 @@ def _evaluate_native(epsf_model, shape: Tuple[int, int]) -> np.ndarray:
     )
 
 
-def reject_extended_stars(stars, box_shape: Tuple[int, int], nsigma: float = 3.0):
+def reject_extended_stars(
+    stars, box_shape: Tuple[int, int], nsigma: float = 3.0, min_keep: int = MIN_STARS
+):
     """
     Keep only stamps on the stellar size locus.
 
     Each stamp's FWHM comes from :func:`fit_moffat_fwhm` on a ``box_shape``
-    box at its cutout centre. Stars are the narrowest sources in the field,
-    so the locus is estimated from the narrower half of the sample: its
-    median ``m`` and robust scatter ``s = 1.4826 MAD`` (floored at 5 % of
-    ``m`` so a perfectly uniform sample is not cut to nothing). Stamps wider
-    than ``m + nsigma * s``, or whose fit fails, are rejected.
+    box at its cutout centre. Extended sources form a one-sided tail to large
+    FWHM, so the locus is found by upper-only iterative clipping: median and
+    MAD-based scatter of the full sample, reject above ``nsigma`` scatters,
+    repeat to convergence. The scatter is floored at 5 % of the locus so a
+    near-uniform sample is not cut on noise. Stamps above the final limit are
+    rejected; a stamp whose fit fails is kept (it was usable before the cut
+    existed and the cut has no evidence against it).
 
-    Returns ``(EPSFStars, record)`` with the locus and the cut in the record.
+    The cut is not applied when it would leave fewer than ``min_keep`` stars:
+    a field is never pushed to tier 2 by the purity cut alone.
+
+    Returns ``(EPSFStars, record)``.
     """
+    from astropy.stats import sigma_clipped_stats
     from photutils.psf import EPSFStars
 
     all_stars = list(stars.all_stars)
@@ -194,19 +213,21 @@ def reject_extended_stars(stars, box_shape: Tuple[int, int], nsigma: float = 3.0
             continue
         fwhm[i] = fit_moffat_fwhm(data[cy - hy : cy + hy + 1, cx - hx : cx + hx + 1])["fwhm_pix"]
 
-    finite = np.sort(fwhm[np.isfinite(fwhm)])
-    if finite.size == 0:
-        return EPSFStars([]), {"locus_fwhm_pix": float("nan"), "max_fwhm_pix": float("nan")}
-    narrow = finite[: max(1, finite.size // 2)]
-    locus = float(np.median(narrow))
-    scatter = max(1.4826 * float(np.median(np.abs(narrow - locus))), 0.05 * locus)
-    limit = locus + nsigma * scatter
-    kept = [s for s, w in zip(all_stars, fwhm) if np.isfinite(w) and w <= limit]
-    return EPSFStars(kept), {
-        "locus_fwhm_pix": locus,
-        "max_fwhm_pix": float(limit),
-        "nsigma": float(nsigma),
-    }
+    finite = fwhm[np.isfinite(fwhm)]
+    record = {"nsigma": float(nsigma), "n_fit_failed": int(len(all_stars) - finite.size)}
+    if finite.size < 3:
+        return stars, {**record, "applied": False, "locus_fwhm_pix": float("nan"), "max_fwhm_pix": float("nan")}
+    _, locus, scatter = sigma_clipped_stats(
+        finite, sigma_lower=1e6, sigma_upper=nsigma, maxiters=None, stdfunc="mad_std"
+    )
+    scatter = max(float(scatter), 0.05 * float(locus))
+    limit = float(locus) + nsigma * scatter
+    keep = ~(fwhm > limit)  # NaN fits are kept
+    record.update(locus_fwhm_pix=float(locus), max_fwhm_pix=limit)
+    if keep.sum() < min_keep:
+        return stars, {**record, "applied": False}
+    kept = [s for s, k in zip(all_stars, keep) if k]
+    return EPSFStars(kept), {**record, "applied": True}
 
 
 def fit_moffat_fwhm(psf: np.ndarray) -> Dict[str, float]:

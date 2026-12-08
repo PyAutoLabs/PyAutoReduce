@@ -4,6 +4,7 @@ import pytest
 from autoreduce.psf.epsf import (
     InsufficientStarsError,
     build_epsf,
+    fit_moffat_fwhm,
     normalise_kernel,
 )
 from autoreduce.psf.stars import (
@@ -60,6 +61,78 @@ class TestNormaliseKernel:
     def test_zero_flux_rejected(self):
         with pytest.raises(ValueError, match="flux"):
             normalise_kernel(np.zeros((21, 21)), (11, 11))
+
+
+def _moffat(shape, x0, y0, fwhm_major, fwhm_minor=None, beta=2.5, theta=0.0, flux=1.0):
+    """Elliptical Moffat image of total flux ~``flux`` (integral to infinity)."""
+    fwhm_minor = fwhm_major if fwhm_minor is None else fwhm_minor
+    k = 2.0 * np.sqrt(2.0 ** (1.0 / beta) - 1.0)
+    ax, ay = fwhm_major / k, fwhm_minor / k
+    yy, xx = np.indices(shape, dtype=np.float64)
+    c, s = np.cos(theta), np.sin(theta)
+    u = (c * (xx - x0) + s * (yy - y0)) / ax
+    v = (-s * (xx - x0) + c * (yy - y0)) / ay
+    norm = (beta - 1.0) / (np.pi * ax * ay)
+    return flux * norm * (1.0 + u * u + v * v) ** (-beta)
+
+
+class TestMoffatFwhm:
+    def test_recovers_non_integer_fwhm_and_ellipticity(self):
+        psf = _moffat((21, 21), 10.2, 9.8, 2.6, 2.2, beta=2.0, theta=0.4)
+        fit = fit_moffat_fwhm(psf)
+        assert fit["fwhm_major_pix"] == pytest.approx(2.6, rel=1e-3)
+        assert fit["fwhm_minor_pix"] == pytest.approx(2.2, rel=1e-3)
+        assert fit["fwhm_pix"] == pytest.approx(np.sqrt(2.6 * 2.2), rel=1e-3)
+        assert fit["ellipticity"] == pytest.approx(1 - 2.2 / 2.6, abs=1e-3)
+        assert fit["moffat_beta"] == pytest.approx(2.0, rel=1e-2)
+
+    def test_empty_kernel_gives_nan(self):
+        assert np.isnan(fit_moffat_fwhm(np.zeros((11, 11)))["fwhm_pix"])
+
+
+class TestEpsfLocalBackground:
+    """PyAutoReduce#98: a sky pedestal in the star stamps must not enter the
+    ePSF, and compact extended sources must not broaden its core."""
+
+    FWHM = 2.0
+    PEDESTAL = 0.05
+
+    def _field(self, n_galaxies=0):
+        from astropy.table import Table
+
+        shape = (600, 600)
+        rng = np.random.default_rng(3)
+        sci = np.full(shape, self.PEDESTAL) + rng.normal(0.0, 1e-4, shape)
+        grid = [(x, y) for y in range(60, 560, 100) for x in range(60, 560, 100)]
+        xs, ys = [], []
+        for i, (x, y) in enumerate(grid):
+            x0, y0 = x + rng.uniform(-0.5, 0.5), y + rng.uniform(-0.5, 0.5)
+            width = 2.2 * self.FWHM if i < n_galaxies else self.FWHM
+            sci += _moffat(shape, x0, y0, width, flux=50.0)
+            xs.append(x0)
+            ys.append(y0)
+        return sci, Table({"xcentroid": xs, "ycentroid": ys})
+
+    def test_pedestal_removed_from_kernel(self):
+        sci, stars = self._field()
+        psf, psf_full, diag = build_epsf(sci, stars, (21, 21), (61, 61))
+        ny, nx = psf_full.shape
+        yy, xx = np.indices(psf_full.shape)
+        ring = psf_full[np.hypot(yy - ny // 2, xx - nx // 2) >= 28]
+        truth = _moffat((61, 61), 30, 30, self.FWHM)
+        assert abs(np.median(ring)) < 1e-4 * psf_full.max()
+        assert psf_full.max() == pytest.approx(truth.max() / truth.sum(), rel=0.05)
+        assert diag["local_background"]["median_level"] == pytest.approx(
+            self.PEDESTAL, rel=0.02
+        )
+        assert diag["fwhm_pix"] == pytest.approx(self.FWHM, rel=0.05)
+
+    def test_extended_sources_rejected(self):
+        sci, stars = self._field(n_galaxies=6)
+        _, _, diag = build_epsf(sci, stars, (21, 21), (61, 61))
+        assert diag["stellar_size_cut"]["n_rejected"] == 6
+        assert diag["n_stars_used"] <= 19
+        assert diag["fwhm_pix"] == pytest.approx(self.FWHM, rel=0.05)
 
 
 class TestTierFailuresAreLoud:

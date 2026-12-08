@@ -2,7 +2,7 @@
 Shared kernel-moment diagnostics.
 
 The two remaining FWHM estimators live with their single callers on
-purpose: `epsf._fwhm_of` (radial half-max, a crude build diagnostic) and
+purpose: `epsf.fit_moffat_fwhm` (elliptical Moffat fit, the build diagnostic) and
 `nirc2_star._fwhm_arcsec` (equivalent-area of the above-half-max core,
 the AO vetting statistic) measure different things.
 """

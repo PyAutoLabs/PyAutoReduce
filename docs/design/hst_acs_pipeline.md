@@ -155,12 +155,21 @@ the N=1 regime, where the standard recipe keeps every flagged pixel.
 would silently revert the deviations in the table above. Only the bits columns
 are mirrored; our explicit kwargs stand.
 
-**Control test — not yet run.** Re-drizzle one striped SLACS target at the old
-`0` and at the MDRIZTAB value and diff the weight and noise maps; the stage-6
-local weight-deficit diagnostic gives that comparison an objective pass/fail.
-If the stripes do not move, the cause is elsewhere — exposure count, dither
-geometry, or genuine bad columns — and these defaults must be reverted rather
-than kept. Run it before these values reach a release.
+**Control test — run 2026-12-03 (PyAutoReduce#91).** slacs0946+1006 was
+re-drizzled at bits 336, at bits 0 and with `cr_method="deepcr"`. Measured
+on the weight cutout rotated so detector columns run horizontally (line
+medians over the central 160 px, not the banded science-region lines the
+diagnostic below uses), the worst line reads 0.807, 0.801 and 0.803, on the
+same lines each time: **the stripes do not move with `final_bits`**. On the
+cached FLC j9op14ohq chip 2, DQ bit 128 (bad column) flags 19 columns over
+more than half their length, while bits 16, 64 and 256 (the 336 set) flag no
+full column. A depth of about 0.8 matches one exposure of four losing a
+column, smoothed by pixfrac 0.8. By the rule this paragraph set, the cause is
+elsewhere than the bits default: the genuine bad columns, at four
+exposures. Bits 336 itself changed 4% of pixels by more than 10% in weight,
+scattered rather than striped. Whether that keeps 336 or reverts to 0 is
+open on #91; the measurement is in the reduce_hst_f814w project
+(`results/tables/t3_bits.json`, `t3_stripes.json`).
 
 **Cosmic-ray rejection — `TargetSpec.cr_method` (issue #61).** The default
 stays the STScI flow above: `driz_cr` against the blotted-median stack. On
@@ -375,17 +384,25 @@ reduced IVM weight along a line through the deflector core. It passes both —
 including the 1.5″ protection whose whole purpose is to guarantee the lens
 itself is clean. `drizzle.diagnostics.check_local_weight_deficit` closes that
 gap: inside the same 1.5″ radius it reports the science-region median weight
-and the worst row/column median, each as a fraction of the cutout median, and
-records them in `reduction.json` beside `weight_uniformity_cutout`. Both axes
-are tested because a detector-column defect maps onto an image row or column
-depending on the frame's orientation on the sky.
+and the worst line median, each as a fraction of the cutout median, and
+records them in `reduction.json` beside `weight_uniformity_cutout`. Lines run
+along image rows, image columns and, for ACS/WFC, every input frame's
+detector-column angle on the cutout grid (`detector_column_angles`, from the
+frame and cutout WCSs). The angle matters: on the north-up (`final_rot=0`)
+grid a detector column runs at the frame's roll, and a row/column median
+averages a stripe through the lens away. slacs1430+4105 read 0.99 on rows and
+columns and 0.79 at its 40.6° detector angle (#91). The angle of the worst
+line is recorded with the verdict (`min_line_angle_deg`).
 
-The limit (0.9) is **provisional and the verdict is recorded, never raised**:
-losing one exposure of N leaves weight (N-1)/N, so 0.9 detects a single lost
-exposure for any N ≤ 9 — the regime where the `sqrt(N/(N-1))` noise inflation
-is visible — but it has not been calibrated against real reductions, and a
-fatal guard at an uncalibrated limit would refuse datasets that are fine. The
-leg-1 control test is what calibrates it.
+The limit (0.9) is **calibrated on three SLACS lenses, and the verdict is
+recorded, never raised**. Losing one exposure of N leaves weight (N-1)/N, so
+0.9 detects a single lost exposure for any N ≤ 9, the regime where the
+`sqrt(N/(N-1))` noise inflation is visible. On the default F814W reductions
+(four exposures, pixfrac 0.8) the worst detector-angle line reads 0.79 for
+slacs1430+4105 and 0.78 for slacs0946+1006 (stripes through the lens) and 1.00
+for slacs0252+0039 (stripe outside the 1.5″ region). The limit sits well clear
+of both groups. Three lenses calibrate a threshold, not a guard that refuses
+data, so it stays a record.
 
 ## Validation — SLACS parity study
 

@@ -269,8 +269,8 @@ class TestLocalWeightDeficit:
         assert diag["n_masked_pixels"] == 0
 
     def test_row_oriented_stripe_is_caught_too(self):
-        # A detector column lands on an image row after drizzling to a sky
-        # frame at the right orientation, so both axes are tested.
+        # Image rows are always tested, alongside columns and any
+        # detector-column angles.
         from autoreduce.drizzle.diagnostics import check_local_weight_deficit
 
         wht = np.full((121, 121), 100.0)
@@ -279,6 +279,70 @@ class TestLocalWeightDeficit:
         assert not verdict["acceptable"]
         assert verdict["min_line_axis"] == "row"
         assert verdict["min_line_ratio"] == pytest.approx(0.5)
+
+    def _diagonal_stripe(self, angle_deg, depth=0.75, shift=0.0):
+        """A one-pixel band at `angle_deg` from +x, `shift` px off the centre."""
+        ys, xs = np.indices((121, 121))
+        phi = np.radians(angle_deg)
+        offset = -(xs - self.CENTER[0]) * np.sin(phi) + (
+            ys - self.CENTER[1]
+        ) * np.cos(phi)
+        wht = np.full((121, 121), 100.0)
+        wht[np.abs(offset - shift) < 0.5] = 100.0 * depth
+        return wht
+
+    @pytest.mark.parametrize("angle", [12.9, 16.4, 40.6, 45.0, 135.0])
+    @pytest.mark.parametrize("shift", [0.0, 0.25, 0.5, 0.75, 3.5])
+    def test_stripe_between_bands_is_still_caught(self, angle, shift):
+        # A one-pixel stripe half a pixel off a band centre splits between two
+        # bands of one phase; the second phase must still see it.
+        from autoreduce.drizzle.diagnostics import check_local_weight_deficit
+
+        verdict = check_local_weight_deficit(
+            self._diagonal_stripe(angle, shift=shift),
+            self.CENTER,
+            self.PIXEL_SCALE,
+            line_angles_deg=[angle],
+        )
+        assert not verdict["acceptable"]
+        assert verdict["min_line_axis"] == "detector"
+        assert abs(verdict["min_line_offset_px"] - shift) <= 0.5
+
+    def test_stripe_at_the_detector_angle_is_missed_by_rows_and_columns(self):
+        # The north-up failure (PyAutoReduce#91): slacs1430+4105's detector
+        # columns run at 40.6 deg on the grid, and a row/column median
+        # averages the stripe away.
+        from autoreduce.drizzle.diagnostics import check_local_weight_deficit
+
+        wht = self._diagonal_stripe(40.6)
+        blind = check_local_weight_deficit(wht, self.CENTER, self.PIXEL_SCALE)
+        assert blind["acceptable"]
+        assert blind["min_line_ratio"] > 0.95
+
+        verdict = check_local_weight_deficit(
+            wht, self.CENTER, self.PIXEL_SCALE, line_angles_deg=[40.6]
+        )
+        assert not verdict["acceptable"]
+        assert verdict["min_line_ratio"] == pytest.approx(0.75)
+        assert verdict["min_line_axis"] == "detector"
+        assert verdict["min_line_angle_deg"] == pytest.approx(40.6)
+        assert verdict["min_line_index"] is None
+        assert verdict["min_line_offset_px"] == pytest.approx(0.0)
+        assert verdict["line_angles_deg"] == [0.0, 90.0, 40.6]
+
+    def test_axis_angles_are_not_tested_twice(self):
+        from autoreduce.drizzle.diagnostics import local_weight_deficit
+
+        stats = local_weight_deficit(
+            self._striped(4),
+            self.CENTER,
+            self.PIXEL_SCALE,
+            line_angles_deg=[90.0, 180.0, 220.6, 40.6, 40.62],
+        )
+        assert stats["line_angles_deg"] == [0.0, 90.0, 40.6]
+        assert stats["min_line_axis"] == "column"
+        assert stats["min_line_index"] == 60
+        assert stats["min_line_angle_deg"] == 90.0
 
     def test_zero_coverage_inside_the_region_reads_as_total_loss(self):
         from autoreduce.drizzle.diagnostics import check_local_weight_deficit
@@ -311,6 +375,64 @@ class TestLocalWeightDeficit:
             local_weight_deficit(
                 np.full((10, 10), 1.0), (500.0, 500.0), self.PIXEL_SCALE
             )
+
+
+def _tan_header(orientat_deg, crpix=(50.0, 50.0), naxis=None):
+    """A TAN header (east-left) whose +y axis sits at ORIENTAT east of north."""
+    from astropy.io import fits
+
+    scale = 0.05 / 3600.0
+    theta = np.radians(orientat_deg)
+    header = fits.Header()
+    if naxis is not None:
+        header["NAXIS"] = 2
+        header["NAXIS1"], header["NAXIS2"] = naxis
+    header["CTYPE1"], header["CTYPE2"] = "RA---TAN", "DEC--TAN"
+    header["CRVAL1"], header["CRVAL2"] = 217.5, 41.1
+    header["CRPIX1"], header["CRPIX2"] = crpix
+    # Pixel +y -> (east, north) = scale * (sin, cos) of ORIENTAT.
+    header["CD1_1"] = -scale * np.cos(theta)
+    header["CD1_2"] = scale * np.sin(theta)
+    header["CD2_1"] = scale * np.sin(theta)
+    header["CD2_2"] = scale * np.cos(theta)
+    return header
+
+
+class TestDetectorColumnAngle:
+    def test_north_up_grid_puts_a_column_at_90_plus_orientat(self):
+        from astropy.wcs import WCS
+
+        from autoreduce.drizzle.diagnostics import detector_column_angle
+
+        grid = WCS(_tan_header(0.0))
+        for orientat, expected in ((-49.4, 40.6), (-73.6, 16.4), (0.0, 90.0)):
+            frame = WCS(_tan_header(orientat))
+            assert detector_column_angle(frame, (100, 100), grid) == pytest.approx(
+                expected, abs=0.05
+            )
+
+    def test_angles_from_frames_one_per_distinct_chip_roll(self, tmp_path):
+        from astropy.io import fits
+
+        from autoreduce.drizzle.diagnostics import detector_column_angles
+
+        paths = []
+        for i, orientats in enumerate(((-49.4, -49.9), (-49.4, -49.9))):
+            hdus = [fits.PrimaryHDU()]
+            for extver, orientat in enumerate(orientats, start=1):
+                header = _tan_header(orientat, naxis=(100, 100))
+                hdu = fits.ImageHDU(
+                    np.zeros((100, 100), np.float32), header=header, name="SCI"
+                )
+                hdu.ver = extver
+                hdus.append(hdu)
+            hdus.append(fits.ImageHDU(np.zeros((100, 100)), name="ERR"))
+            path = tmp_path / f"frame{i}_flc.fits"
+            fits.HDUList(hdus).writeto(path)
+            paths.append(path)
+
+        angles = detector_column_angles(paths, _tan_header(0.0))
+        assert angles == pytest.approx([40.1, 40.6], abs=1e-9)
 
 
 def test_provenance_record(tmp_path):

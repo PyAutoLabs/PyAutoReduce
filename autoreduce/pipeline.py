@@ -22,7 +22,11 @@ from .acquire import mast as mast_mod
 from .acquire import quality as quality_mod
 from .align import diagnostics as align_mod
 from .drizzle import combine as combine_mod
-from .drizzle.diagnostics import check_local_weight_deficit, check_weight_uniformity
+from .drizzle.diagnostics import (
+    check_local_weight_deficit,
+    check_weight_uniformity,
+    detector_column_angles,
+)
 from .instruments import InstrumentAdapter
 from .noise import rms as rms_mod
 from .package import cosmic_rays as cr_mod
@@ -32,6 +36,12 @@ from .package import provenance as provenance_mod
 from .psf import epsf as epsf_mod
 from .psf import stars as stars_mod
 from .target import TargetSpec
+
+# Instruments whose `local_weight_deficit` also tests lines at each input
+# frame's detector-column angle. ACS/WFC is where the stripe class was
+# measured and the limit calibrated (PyAutoReduce#91); other instruments keep
+# the row/column test until they are calibrated too.
+_DETECTOR_ANGLE_INSTRUMENTS = ("acs_wfc",)
 
 
 @dataclass
@@ -708,7 +718,7 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
 
     # The mosaic-wide WHT uniformity mixes coverage tiers across the full
     # union footprint; the science verdict belongs to the cutout region.
-    wht_cut, _, _ = cutout_mod.make_cutout(
+    wht_cut, wht_cut_header, _ = cutout_mod.make_cutout(
         wht, header, spec.ra, spec.dec, spec.cutout_shape
     )
     ctx.record["drizzle"]["weight_uniformity_cutout"] = check_weight_uniformity(
@@ -717,9 +727,19 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     # ...and the cutout-wide statistic still averages the lens away: a stripe
     # of reduced-but-finite coverage through the deflector core moves neither
     # it nor the bad-pixel policy above (issue #65 leg 2). Recorded, not
-    # raised — the limit is provisional until the leg-1 control test.
+    # raised. On a north-up grid a detector column runs at the frame's roll
+    # angle, not along an image axis, so the lines are also tested at each
+    # input frame's detector-column angle (PyAutoReduce#91).
+    line_angles = (
+        detector_column_angles(ctx.exposures, wht_cut_header)
+        if ctx.adapter.key in _DETECTOR_ANGLE_INSTRUMENTS
+        else []
+    )
     ctx.record["drizzle"]["local_weight_deficit"] = check_local_weight_deficit(
-        wht_cut, center_xy=center_xy, pixel_scale=spec.final_scale
+        wht_cut,
+        center_xy=center_xy,
+        pixel_scale=spec.final_scale,
+        line_angles_deg=line_angles,
     )
 
     fits.PrimaryHDU(psf.astype(np.float32)).writeto(

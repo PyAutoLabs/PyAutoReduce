@@ -4,6 +4,8 @@ user-facing ``pixfrac``/``kernel`` dials are auditable per dataset
 (design doc stage 3).
 """
 
+from typing import Iterable, Sequence
+
 import numpy as np
 
 
@@ -42,9 +44,18 @@ SCIENCE_RADIUS_ARCSEC = 1.5
 # flagged. Derivation: losing one exposure of N along a column leaves IVM
 # weight (N-1)/N, so 0.9 detects a single lost exposure for any N <= 9 —
 # exactly the few-exposure regime where the sqrt(N/(N-1)) noise inflation
-# is visible (x1.41 at N=2 ... x1.06 at N=9). PROVISIONAL: uncalibrated
-# against real reductions, which is why the verdict is recorded and never
-# raised (issue #65 leg 2).
+# is visible (x1.41 at N=2 ... x1.06 at N=9).
+#
+# Calibrated on three SLACS ACS/WFC F814W reductions (4 exposures, pixfrac
+# 0.8, north-up; issue #65 control test, PyAutoReduce#91). Worst line at the
+# detector-column angle, as a fraction of the cutout median:
+#   slacs1430+4105  0.79  stripe through the lens      -> flagged
+#   slacs0946+1006  0.80  stripe 0.15" from the centre -> flagged
+#   slacs0252+0039  1.00  stripe misses the 1.5" region -> clean
+# A real stripe (one exposure of four lost, smoothed by pixfrac) sits at
+# 0.79-0.82 and a clean region near 1.0, so 0.9 separates them with room on
+# both sides. Still recorded, never raised: three lenses calibrate a
+# threshold, not a guard that refuses data.
 LOCAL_WEIGHT_DEFICIT_LIMIT = 0.9
 
 
@@ -53,6 +64,7 @@ def local_weight_deficit(
     center_xy,
     pixel_scale: float,
     radius_arcsec: float = SCIENCE_RADIUS_ARCSEC,
+    line_angles_deg: Sequence[float] = (),
 ) -> dict:
     """
     Local coverage deficit inside the science region (issue #65 leg 2).
@@ -70,13 +82,24 @@ def local_weight_deficit(
 
     - ``science_median_ratio`` — median weight inside `radius_arcsec`. Catches
       a uniformly-degraded science region.
-    - ``min_line_ratio`` — the worst row/column median, over lines crossing
-      the science region. Catches the stripe: a single degraded column barely
+    - ``min_line_ratio`` — the worst line median, over lines crossing the
+      science region. Catches the stripe: a single degraded column barely
       shifts the region median but drives this down to (N-1)/N.
 
-    Both axes are tested because a detector-column defect lands on an image
-    column only for a north-up frame at the detector's own orientation; after
-    drizzling to a common sky frame it can run either way.
+    A detector-column defect lands on an image column only when the output
+    grid shares the detector's orientation. On a north-up mosaic it runs at
+    the frame's ORIENTAT-dependent angle, and a row/column median averages
+    it away (slacs1430+4105: 0.99 on rows/columns, 0.79 at 40.6 deg). So
+    lines are tested along image rows (0 deg), image columns (90 deg) and
+    every angle in `line_angles_deg` — the detector-column angles on this
+    grid, from `detector_column_angles`. Angles are degrees counter-clockwise
+    from the cutout +x axis.
+
+    A line is the band of pixels whose centres lie within half a pixel of
+    it, binned by perpendicular offset from the science centre. No
+    interpolation: resampling would blend a thin stripe into its neighbours
+    and hide part of its depth. At 0 and 90 deg a band is exactly one image
+    row or column.
     """
     wht = np.asarray(wht, dtype=float)
     if wht.ndim != 2:
@@ -102,24 +125,43 @@ def local_weight_deficit(
     science_weights = np.where(good, wht, 0.0)[science]
     science_median_ratio = float(np.median(science_weights) / median_all)
 
+    dx, dy = xs - cx, ys - cy
+    angles = [0.0, 90.0]
+    for angle in line_angles_deg:
+        angle = round(float(angle) % 180.0, 1) % 180.0
+        if all(abs(angle - a) > 0.05 for a in angles):
+            angles.append(angle)
+
     min_line_ratio = np.inf
-    min_line_axis, min_line_index = None, None
-    for axis, name in ((0, "column"), (1, "row")):
-        # Lines are indexed along the *other* axis: axis=0 collapses rows, so
-        # each entry is one image column.
-        crossed = np.flatnonzero(science.any(axis=axis))
-        for index in crossed:
-            line = science.take(index, axis=1 - axis)
-            values = np.where(good, wht, 0.0).take(index, axis=1 - axis)[line]
+    min_line_axis, min_line_index, min_line_angle = None, None, None
+    for angle in angles:
+        if angle == 0.0:
+            # Rows: indexed by image row, as the axis-aligned test always was.
+            line_id, name = ys, "row"
+        elif angle == 90.0:
+            line_id, name = xs, "column"
+        else:
+            phi = np.radians(angle)
+            offset = -dx * np.sin(phi) + dy * np.cos(phi)
+            # floor(s + 0.5), not np.round: banker's rounding would merge the
+            # bands at -0.5 and +0.5 into one line.
+            line_id, name = np.floor(offset + 0.5).astype(int), "detector"
+        science_ids = line_id[science]
+        for index in np.unique(science_ids):
+            values = science_weights[science_ids == index]
             ratio = float(np.median(values) / median_all)
             if ratio < min_line_ratio:
-                min_line_ratio, min_line_axis, min_line_index = ratio, name, int(index)
+                min_line_ratio = ratio
+                min_line_axis, min_line_index = name, int(index)
+                min_line_angle = angle
 
     return {
         "science_median_ratio": science_median_ratio,
         "min_line_ratio": min_line_ratio,
         "min_line_axis": min_line_axis,
         "min_line_index": min_line_index,
+        "min_line_angle_deg": min_line_angle,
+        "line_angles_deg": angles,
         "radius_arcsec": radius_arcsec,
         "n_science_pixels": int(science.sum()),
     }
@@ -130,20 +172,69 @@ def check_local_weight_deficit(
     center_xy,
     pixel_scale: float,
     radius_arcsec: float = SCIENCE_RADIUS_ARCSEC,
+    line_angles_deg: Sequence[float] = (),
 ) -> dict:
     """
     Compute the local deficit and its verdict for the provenance record.
 
-    **Records, never raises.** The limit is provisional (see
-    `LOCAL_WEIGHT_DEFICIT_LIMIT`) and has not been calibrated against real
-    reductions, so a fatal guard here would refuse datasets that are very
-    likely fine. `acceptable=False` in `reduction.json` is the signal; the
-    control test for issue #65 leg 1 is what calibrates the limit.
+    **Records, never raises.** The limit is calibrated on three lenses only
+    (see `LOCAL_WEIGHT_DEFICIT_LIMIT`), so a fatal guard here would refuse
+    datasets on too little evidence. `acceptable=False` in `reduction.json`
+    is the signal.
     """
-    stats = local_weight_deficit(wht, center_xy, pixel_scale, radius_arcsec)
+    stats = local_weight_deficit(
+        wht, center_xy, pixel_scale, radius_arcsec, line_angles_deg
+    )
     worst = min(stats["science_median_ratio"], stats["min_line_ratio"])
     return {
         **stats,
         "limit": LOCAL_WEIGHT_DEFICIT_LIMIT,
         "acceptable": worst >= LOCAL_WEIGHT_DEFICIT_LIMIT,
     }
+
+
+def detector_column_angle(frame_wcs, frame_shape, grid_wcs) -> float:
+    """
+    The angle a detector column makes on another pixel grid.
+
+    Maps two points along the detector column through the middle of the
+    frame (`frame_shape` is the frame's numpy (ny, nx)) to sky with
+    `frame_wcs`, then to `grid_wcs` pixels. Returns degrees counter-clockwise
+    from the grid's +x axis, in [0, 180). Using the WCS rather than ORIENTAT
+    alone carries any flip or skew in either grid.
+    """
+    ny, nx = frame_shape
+    x0, y0 = 0.5 * (nx - 1), 0.5 * (ny - 1)
+    step = 0.25 * ny
+    sky = frame_wcs.pixel_to_world_values([x0, x0], [y0 - step, y0 + step])
+    gx, gy = grid_wcs.world_to_pixel_values(*sky)
+    angle = np.degrees(np.arctan2(gy[1] - gy[0], gx[1] - gx[0]))
+    return float(angle % 180.0)
+
+
+def detector_column_angles(frame_paths: Iterable, grid_header) -> list:
+    """
+    Detector-column angles on a grid, one per SCI extension of each frame.
+
+    Feeds `local_weight_deficit(line_angles_deg=...)`. Returns them rounded
+    to 0.1 deg and deduplicated (a dithered visit shares one roll, so four
+    exposures of two chips give two angles).
+    """
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    grid_wcs = WCS(grid_header).celestial
+    angles = []
+    for path in frame_paths:
+        with fits.open(path) as hdul:
+            for hdu in hdul:
+                if hdu.name != "SCI" or hdu.header.get("NAXIS", 0) != 2:
+                    continue
+                shape = (hdu.header["NAXIS2"], hdu.header["NAXIS1"])
+                frame_wcs = WCS(hdu.header, hdul)
+                angle = round(
+                    detector_column_angle(frame_wcs, shape, grid_wcs), 1
+                ) % 180.0
+                if all(abs(angle - a) > 0.05 for a in angles):
+                    angles.append(angle)
+    return sorted(angles)

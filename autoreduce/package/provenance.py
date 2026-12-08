@@ -6,19 +6,179 @@ pixel came from and how it was made.
 
 import json
 import platform
+import subprocess
 import time
 from pathlib import Path
-from typing import Dict
+from typing import Dict, List, Optional, Sequence
 
 
-def software_versions() -> Dict[str, str]:
-    versions = {"python": platform.python_version()}
-    for package in ("autoreduce", "astropy", "numpy", "photutils", "drizzlepac", "astroquery"):
+_PACKAGES = (
+    "autoreduce",
+    "astropy",
+    "numpy",
+    "photutils",
+    "drizzlepac",
+    "astroquery",
+    # CRDS assigns the reference files; its version is part of the
+    # calibration state (see `calibration_state`).
+    "crds",
+)
+
+
+def _git_state(directory: Path) -> Dict[str, Optional[object]]:
+    """
+    The commit (and whether the tree is dirty) of the checkout holding
+    `directory`. A development install reports ``9999.0.0.dev0`` as its
+    version, so the commit is the only thing that pins the code. Both are
+    None outside a git checkout (a wheel install).
+    """
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if commit.returncode != 0:
+            return {"commit": None, "dirty": None}
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        dirty = bool(status.stdout.strip()) if status.returncode == 0 else None
+        return {"commit": commit.stdout.strip(), "dirty": dirty}
+    except (OSError, subprocess.SubprocessError):
+        return {"commit": None, "dirty": None}
+
+
+def software_versions() -> Dict[str, object]:
+    versions: Dict[str, object] = {"python": platform.python_version()}
+    for package in _PACKAGES:
         try:
             versions[package] = __import__(package).__version__
         except Exception:
             versions[package] = "not-installed"
+    git = _git_state(Path(__file__).resolve().parent)
+    versions["autoreduce_git_commit"] = git["commit"]
+    versions["autoreduce_git_dirty"] = git["dirty"]
     return versions
+
+
+def _value(header, key: str):
+    """A header value as a JSON-safe scalar; None when the key is absent."""
+    if header is None or key not in header:
+        return None
+    value = header[key]
+    if isinstance(value, (bool, int, float, str)) or value is None:
+        return value
+    return str(value)
+
+
+def _sci_extensions(hdul) -> List:
+    return [hdu for hdu in hdul if hdu.name == "SCI"]
+
+
+def exposure_facts(paths: Sequence[Path]) -> List[Dict]:
+    """
+    The facts each combined exposure contributes, read from its own headers.
+
+    Exposure time, the commanded dither offset (POSTARG), roll (ORIENTAT)
+    and the WCS solution the exposure was aligned with identify what was
+    combined; MDRIZSKY is the sky AstroDrizzle subtracted from each chip, so
+    this must run after the drizzle stage, which writes it into the inputs.
+    Keys a header does not carry are recorded as None, never guessed.
+    """
+    from astropy.io import fits
+
+    facts = []
+    for path in paths:
+        with fits.open(path) as hdul:
+            primary = hdul[0].header
+            scis = _sci_extensions(hdul)
+            first = scis[0].header if scis else None
+            facts.append(
+                {
+                    "file": Path(path).name,
+                    "rootname": _value(primary, "ROOTNAME"),
+                    "asn_id": _value(primary, "ASN_ID"),
+                    "exptime": _value(primary, "EXPTIME"),
+                    "date_obs": _value(primary, "DATE-OBS"),
+                    "time_obs": _value(primary, "TIME-OBS"),
+                    "postarg1": _value(primary, "POSTARG1"),
+                    "postarg2": _value(primary, "POSTARG2"),
+                    "pattern": _value(primary, "PATTERN1"),
+                    "pattern_step": _value(primary, "PATTSTEP"),
+                    "orientat": _value(first, "ORIENTAT"),
+                    "wcsname": _value(first, "WCSNAME"),
+                    "chips": [
+                        {
+                            "extver": int(hdu.ver),
+                            "ccdchip": _value(hdu.header, "CCDCHIP"),
+                            "mdrizsky": _value(hdu.header, "MDRIZSKY"),
+                            "photflam": _value(hdu.header, "PHOTFLAM"),
+                        }
+                        for hdu in scis
+                    ],
+                }
+            )
+    return facts
+
+
+# Primary-header keywords that end like reference files but are not CRDS
+# assignments.
+_NOT_REFERENCES = ("ASN_TAB",)
+
+PHOTOMETRY_KEYS = ("PHOTFLAM", "PHOTPLAM", "PHOTZPT", "PHOTMODE")
+
+
+def reference_files(primary_header) -> Dict[str, str]:
+    """The reference-file keywords (``*FILE``/``*TAB``) of one exposure."""
+    return {
+        key: str(primary_header[key])
+        for key in primary_header
+        if key.endswith(("FILE", "TAB")) and key not in _NOT_REFERENCES
+    }
+
+
+def _one_or_all(values: List):
+    """The single value when every exposure agrees, else the list."""
+    distinct = list(dict.fromkeys(values))
+    return distinct[0] if len(distinct) == 1 else distinct
+
+
+def calibration_state(
+    paths: Sequence[Path], mosaic_header=None, references_synced: bool = None
+) -> Dict:
+    """
+    The calibration a dataset depends on, for a rerun to reproduce or diff.
+
+    CRDS re-syncs on every reduction and may reassign reference files, so
+    the context (CRDS_CTX), the CRDS version (CRDS_VER) and the files each
+    exposure points at are recorded as the headers hold them after the
+    sync. The photometric keywords come from the drizzled mosaic header,
+    which the data's units relate to.
+    """
+    from astropy.io import fits
+
+    contexts, versions, bestrefs = [], [], {}
+    for path in paths:
+        primary = fits.getheader(path, 0)
+        contexts.append(_value(primary, "CRDS_CTX"))
+        versions.append(_value(primary, "CRDS_VER"))
+        bestrefs[Path(path).name] = reference_files(primary)
+    state = {
+        "crds_context": _one_or_all(contexts) if contexts else None,
+        "crds_version": _one_or_all(versions) if versions else None,
+        "references_synced": references_synced,
+        "bestrefs": bestrefs,
+    }
+    for key in PHOTOMETRY_KEYS:
+        state[key.lower()] = _value(mosaic_header, key)
+    return state
 
 
 def write_reduction_json(out_dir: Path, record: Dict) -> Path:

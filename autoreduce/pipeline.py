@@ -722,10 +722,13 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
         wht_cut, center_xy=center_xy, pixel_scale=spec.final_scale
     )
 
-    fits.PrimaryHDU(psf.astype(np.float32)).writeto(
+    psf_header = cutout_mod.psf_header(
+        header, spec.final_scale, (ctx.record.get("psf") or {}).get("method")
+    )
+    fits.PrimaryHDU(psf.astype(np.float32), header=psf_header).writeto(
         out_dir / "psf.fits", overwrite=True
     )
-    fits.PrimaryHDU(psf_full.astype(np.float32)).writeto(
+    fits.PrimaryHDU(psf_full.astype(np.float32), header=psf_header).writeto(
         out_dir / "psf_full.fits", overwrite=True
     )
     products = ["data.fits", "noise_map.fits", "psf.fits", "psf_full.fits"]
@@ -797,6 +800,26 @@ def _package_frames(ctx: _StageContext) -> None:
     )
     ctx.record["frames"] = fragment
     ctx.record["package"]["products"].append("frames/manifest.json")
+
+
+def _record_exposure_state(ctx: _StageContext, header) -> None:
+    """
+    Per-exposure facts and the calibration state, read from the combined
+    exposures' own headers (PyAutoReduce#93).
+
+    Runs after the drizzle stage: AstroDrizzle writes the sky it subtracted
+    (MDRIZSKY) into its inputs, and the CRDS sync has already written the
+    context and reference assignments, so the headers now hold what this
+    reduction used. `acquire.exposures` keeps its list of file names.
+    """
+    ctx.record["acquire"]["exposure_facts"] = provenance_mod.exposure_facts(
+        ctx.exposures
+    )
+    ctx.record["calibration"] = provenance_mod.calibration_state(
+        ctx.exposures,
+        mosaic_header=header,
+        references_synced=ctx.record["acquire"].get("references_synced"),
+    )
 
 
 def _evict(cache: cache_mod.ExposureCache, name: str, evict_when_done: bool) -> None:
@@ -918,6 +941,8 @@ def reduce_target(
     psf, psf_full = _psf(ctx, sci, header, noise)
     _package(ctx, sci, header, wht, noise, psf, psf_full)
     _package_frames(ctx)
+    if ctx.adapter.archive != "koa":
+        _record_exposure_state(ctx, header)
     provenance_mod.write_reduction_json(out_dir, ctx.record)
     _evict(ctx.cache, ctx.spec.name, evict_when_done)
 

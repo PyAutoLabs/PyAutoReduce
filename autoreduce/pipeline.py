@@ -807,10 +807,12 @@ def _record_exposure_state(ctx: _StageContext, header) -> None:
     Per-exposure facts and the calibration state, read from the combined
     exposures' own headers (PyAutoReduce#93).
 
-    Runs after the drizzle stage: AstroDrizzle writes the sky it subtracted
-    (MDRIZSKY) into its inputs, and the CRDS sync has already written the
-    context and reference assignments, so the headers now hold what this
-    reduction used. `acquire.exposures` keeps its list of file names.
+    Runs straight after the science drizzle: AstroDrizzle writes the sky it
+    subtracted (MDRIZSKY) into its inputs, and the CRDS sync has already
+    written the context and reference assignments, so the headers now hold
+    what the shipped mosaic used. It must run before the PSF stage, whose
+    optional no-CR star pass drizzles the same inputs again and rewrites
+    MDRIZSKY. `acquire.exposures` keeps its list of file names.
     """
     ctx.record["acquire"]["exposure_facts"] = provenance_mod.exposure_facts(
         ctx.exposures
@@ -937,12 +939,12 @@ def reduce_target(
     _ground_prepare(ctx)
     _inject(ctx)
     sci, header, wht, exptime = _combine(ctx)
+    if ctx.adapter.archive != "koa":
+        _record_exposure_state(ctx, header)
     noise = _noise(ctx, sci, wht, exptime, header)
     psf, psf_full = _psf(ctx, sci, header, noise)
     _package(ctx, sci, header, wht, noise, psf, psf_full)
     _package_frames(ctx)
-    if ctx.adapter.archive != "koa":
-        _record_exposure_state(ctx, header)
     provenance_mod.write_reduction_json(out_dir, ctx.record)
     _evict(ctx.cache, ctx.spec.name, evict_when_done)
 

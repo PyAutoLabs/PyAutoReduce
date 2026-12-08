@@ -330,6 +330,20 @@ def test_provenance_record(tmp_path):
     assert commit is None or len(commit) == 40
 
 
+
+def test_git_state_ignores_a_repository_that_does_not_track_the_package(tmp_path):
+    import subprocess
+
+    from autoreduce.package.provenance import _git_state
+
+    # A wheel installed into a virtualenv inside someone else's repository.
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    site = tmp_path / ".venv" / "autoreduce" / "package"
+    site.mkdir(parents=True)
+    (site / "provenance.py").write_text("")
+    assert _git_state(site) == {"commit": None, "dirty": None}
+    assert _git_state(tmp_path.parent) == {"commit": None, "dirty": None}
+
 def _synthetic_flc(path, rootname, postarg1, mdrizsky, ctx="hst_1377.pmap"):
     """A two-chip ACS/WFC-like FLC with the headers the record reads."""
     from astropy.io import fits

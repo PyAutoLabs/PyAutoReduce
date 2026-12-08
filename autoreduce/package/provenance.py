@@ -30,9 +30,20 @@ def _git_state(directory: Path) -> Dict[str, Optional[object]]:
     The commit (and whether the tree is dirty) of the checkout holding
     `directory`. A development install reports ``9999.0.0.dev0`` as its
     version, so the commit is the only thing that pins the code. Both are
-    None outside a git checkout (a wheel install).
+    None unless that checkout tracks this file: a wheel installed into a
+    virtualenv inside some other git repository must not record that
+    repository's commit.
     """
     try:
+        tracked = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", Path(__file__).name],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        if tracked.returncode != 0:
+            return {"commit": None, "dirty": None}
         commit = subprocess.run(
             ["git", "rev-parse", "HEAD"],
             cwd=directory,
@@ -155,6 +166,11 @@ def calibration_state(
 ) -> Dict:
     """
     The calibration a dataset depends on, for a rerun to reproduce or diff.
+
+    ``bestrefs`` are the reference files the headers point at after the CRDS
+    sync, which the drizzle stage (IVM weights, distortion) uses. The FLC
+    pixels themselves were calibrated by MAST's pipeline; PyAutoReduce does
+    not re-run calacs.
 
     CRDS re-syncs on every reduction and may reassign reference files, so
     the context (CRDS_CTX), the CRDS version (CRDS_VER) and the files each

@@ -495,8 +495,10 @@ def _noise(ctx: _StageContext, sci, wht, exptime: float, header=None) -> np.ndar
 
 
 _NOISE_RECIPES = {
-    "empirical": "sqrt(k^2/wht + max(sci,0)/exptime), k measured on blank sky",
-    "ivm": "sqrt(1/wht + max(sci,0)/exptime)",
+    "empirical": (
+        "sqrt(k^2/wht + max(sci-sky,0)/exptime), k and sky measured on blank sky"
+    ),
+    "ivm": "sqrt(1/wht + max(sci-sky,0)/exptime), sky measured on blank sky",
     "ivm_times_r": "R * sqrt(max(sci,0)/exptime + 1/wht)",
 }
 
@@ -506,7 +508,9 @@ def _noise_astrodrizzle(ctx: _StageContext, sci, wht, exptime: float, header):
     HST noise map under `TargetSpec.noise_calibration` (rms.py docstring).
     The blank-sky measurement runs in every mode so the record always
     carries it; only "empirical" uses k, and only "empirical" fails when the
-    field has too little clean sky.
+    field has too little clean sky. "empirical" and "ivm" subtract the
+    blank-sky sky level from the source Poisson term (0 when the "ivm"
+    measurement failed); "ivm_times_r" keeps the legacy recipe.
     """
     from astropy.wcs import WCS
 
@@ -532,6 +536,7 @@ def _noise_astrodrizzle(ctx: _StageContext, sci, wht, exptime: float, header):
         k, r_applied = 1.0, 1.0
     else:
         k, r_applied = 1.0, casertano
+    sky = 0.0 if mode == "ivm_times_r" else float(blank_sky.get("sky_level", 0.0))
 
     noise = rms_mod.noise_map_from(
         sci,
@@ -539,12 +544,14 @@ def _noise_astrodrizzle(ctx: _StageContext, sci, wht, exptime: float, header):
         exptime=float(exptime),
         correlated_noise_factor=r_applied,
         background_scale=k,
+        sky_level=sky,
     )
     ctx.record["noise"] = {
         "recipe": _NOISE_RECIPES[mode],
         "mode": mode,
         "background_scale": k,
         "correlated_noise_factor": r_applied,
+        "source_sky_level": sky,
         "casertano_r_reference": casertano,
         "exptime": float(exptime),
         "empirical_background_rms": rms_mod.empirical_background_rms(

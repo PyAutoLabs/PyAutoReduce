@@ -62,6 +62,7 @@ def inject_into_prepared(
     Inject into work-dir copies of the prepared frames; returns the new
     paths and the provenance fragment.
     """
+    spec = spec.resolve_final_scale(adapter)[0]  # None -> adapter's scale
     from astropy.io import fits
 
     from ..drizzle.nirc2_combine import mosaic_geometry

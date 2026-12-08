@@ -49,6 +49,12 @@ class _StageContext:
     # the prepared PSF-star products the psf stage consumes.
     ground: Dict = field(default_factory=dict)
 
+    def __post_init__(self):
+        # Every stage reads a concrete output scale; reduce_target has
+        # usually resolved it already (idempotent), this covers direct use.
+        if self.adapter.domain == "imaging":
+            self.spec = self.spec.resolve_final_scale(self.adapter)[0]
+
 
 def _acquire_koa(ctx: _StageContext) -> None:
     """

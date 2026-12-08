@@ -21,7 +21,9 @@ the blank-sky map sat 1.4%, 3.1% and 1.0% above the background term alone;
 with S it sits 0.5 to 0.7% above, the positive half of the background noise
 that ``max(., 0)`` keeps. A 2D sky (photutils Background2D, 128 px boxes)
 gained nothing over the single level. "ivm_times_r" keeps the legacy recipe
-bit for bit (no S). The shipped data are not changed.
+bit for bit (no S). A negative S (an over-subtracted sky) is applied as
+measured: the source counts are then ``sci - S``, above ``sci``. The
+shipped data are not changed.
 
 ``k`` (`measure_background_scale`) is measured on blank sky of the full
 mosaic: the ratio of the uncorrelated-equivalent noise from 5 x 5 block sums

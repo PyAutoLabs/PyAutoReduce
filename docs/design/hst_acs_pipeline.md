@@ -156,8 +156,10 @@ would silently revert the deviations in the table above. Only the bits columns
 are mirrored; our explicit kwargs stand.
 
 **Control test — run 2026-12-03 (PyAutoReduce#91).** slacs0946+1006 was
-re-drizzled at bits 336, at bits 0 and with `cr_method="deepcr"`. The worst
-weight line at the detector-column angle reads 0.807, 0.801 and 0.803, on the
+re-drizzled at bits 336, at bits 0 and with `cr_method="deepcr"`. Measured
+on the weight cutout rotated so detector columns run horizontally (line
+medians over the central 160 px, not the banded science-region lines the
+diagnostic below uses), the worst line reads 0.807, 0.801 and 0.803, on the
 same lines each time: **the stripes do not move with `final_bits`**. On the
 cached FLC j9op14ohq chip 2, DQ bit 128 (bad column) flags 19 columns over
 more than half their length, while bits 16, 64 and 256 (the 336 set) flag no
@@ -397,9 +399,10 @@ recorded, never raised**. Losing one exposure of N leaves weight (N-1)/N, so
 0.9 detects a single lost exposure for any N ≤ 9, the regime where the
 `sqrt(N/(N-1))` noise inflation is visible. On the default F814W reductions
 (four exposures, pixfrac 0.8) the worst detector-angle line reads 0.79 for
-slacs1430+4105 and 0.78 for slacs0946+1006 (stripes through the lens) and 1.00 for slacs0252+0039 (stripe outside the 1.5″
-region). The limit sits well clear of both groups. Three lenses calibrate a
-threshold, not a guard that refuses data, so it stays a record.
+slacs1430+4105 and 0.78 for slacs0946+1006 (stripes through the lens) and 1.00
+for slacs0252+0039 (stripe outside the 1.5″ region). The limit sits well clear
+of both groups. Three lenses calibrate a threshold, not a guard that refuses
+data, so it stays a record.
 
 ## Validation — SLACS parity study
 

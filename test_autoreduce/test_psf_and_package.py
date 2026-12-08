@@ -280,16 +280,33 @@ class TestLocalWeightDeficit:
         assert verdict["min_line_axis"] == "row"
         assert verdict["min_line_ratio"] == pytest.approx(0.5)
 
-    def _diagonal_stripe(self, angle_deg, depth=0.75):
-        """A one-pixel band through the centre at `angle_deg` from +x."""
+    def _diagonal_stripe(self, angle_deg, depth=0.75, shift=0.0):
+        """A one-pixel band at `angle_deg` from +x, `shift` px off the centre."""
         ys, xs = np.indices((121, 121))
         phi = np.radians(angle_deg)
         offset = -(xs - self.CENTER[0]) * np.sin(phi) + (
             ys - self.CENTER[1]
         ) * np.cos(phi)
         wht = np.full((121, 121), 100.0)
-        wht[np.abs(offset) < 0.5] = 100.0 * depth
+        wht[np.abs(offset - shift) < 0.5] = 100.0 * depth
         return wht
+
+    @pytest.mark.parametrize("angle", [12.9, 16.4, 40.6, 45.0, 135.0])
+    @pytest.mark.parametrize("shift", [0.0, 0.25, 0.5, 0.75, 3.5])
+    def test_stripe_between_bands_is_still_caught(self, angle, shift):
+        # A one-pixel stripe half a pixel off a band centre splits between two
+        # bands of one phase; the second phase must still see it.
+        from autoreduce.drizzle.diagnostics import check_local_weight_deficit
+
+        verdict = check_local_weight_deficit(
+            self._diagonal_stripe(angle, shift=shift),
+            self.CENTER,
+            self.PIXEL_SCALE,
+            line_angles_deg=[angle],
+        )
+        assert not verdict["acceptable"]
+        assert verdict["min_line_axis"] == "detector"
+        assert abs(verdict["min_line_offset_px"] - shift) <= 0.5
 
     def test_stripe_at_the_detector_angle_is_missed_by_rows_and_columns(self):
         # The north-up failure (PyAutoReduce#91): slacs1430+4105's detector
@@ -309,7 +326,8 @@ class TestLocalWeightDeficit:
         assert verdict["min_line_ratio"] == pytest.approx(0.75)
         assert verdict["min_line_axis"] == "detector"
         assert verdict["min_line_angle_deg"] == pytest.approx(40.6)
-        assert verdict["min_line_index"] == 0
+        assert verdict["min_line_index"] is None
+        assert verdict["min_line_offset_px"] == pytest.approx(0.0)
         assert verdict["line_angles_deg"] == [0.0, 90.0, 40.6]
 
     def test_axis_angles_are_not_tested_twice(self):

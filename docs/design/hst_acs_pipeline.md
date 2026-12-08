@@ -397,8 +397,7 @@ recorded, never raised**. Losing one exposure of N leaves weight (N-1)/N, so
 0.9 detects a single lost exposure for any N ≤ 9, the regime where the
 `sqrt(N/(N-1))` noise inflation is visible. On the default F814W reductions
 (four exposures, pixfrac 0.8) the worst detector-angle line reads 0.79 for
-slacs1430+4105 (stripe through the lens), 0.80 for slacs0946+1006 (stripe
-0.15″ from the centre) and 1.00 for slacs0252+0039 (stripe outside the 1.5″
+slacs1430+4105 and 0.78 for slacs0946+1006 (stripes through the lens) and 1.00 for slacs0252+0039 (stripe outside the 1.5″
 region). The limit sits well clear of both groups. Three lenses calibrate a
 threshold, not a guard that refuses data, so it stays a record.
 

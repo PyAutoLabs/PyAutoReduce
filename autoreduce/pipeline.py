@@ -730,17 +730,24 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     # raised. On a north-up grid a detector column runs at the frame's roll
     # angle, not along an image axis, so the lines are also tested at each
     # input frame's detector-column angle (PyAutoReduce#91).
-    line_angles = (
-        detector_column_angles(ctx.exposures, wht_cut_header)
-        if ctx.adapter.key in _DETECTOR_ANGLE_INSTRUMENTS
-        else []
-    )
-    ctx.record["drizzle"]["local_weight_deficit"] = check_local_weight_deficit(
+    # The diagnostic records and never raises, so a frame WCS that cannot be
+    # read falls back to rows and columns and says so, rather than abort
+    # packaging.
+    line_angles, angle_error = [], None
+    if ctx.adapter.key in _DETECTOR_ANGLE_INSTRUMENTS:
+        try:
+            line_angles = detector_column_angles(ctx.exposures, wht_cut_header)
+        except Exception as exc:  # noqa: BLE001 - recorded, never raised
+            angle_error = f"{type(exc).__name__}: {exc}"
+    deficit = check_local_weight_deficit(
         wht_cut,
         center_xy=center_xy,
         pixel_scale=spec.final_scale,
         line_angles_deg=line_angles,
     )
+    if angle_error is not None:
+        deficit["detector_angle_error"] = angle_error
+    ctx.record["drizzle"]["local_weight_deficit"] = deficit
 
     fits.PrimaryHDU(psf.astype(np.float32)).writeto(
         out_dir / "psf.fits", overwrite=True

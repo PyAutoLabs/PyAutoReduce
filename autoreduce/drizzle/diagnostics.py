@@ -50,10 +50,10 @@ SCIENCE_RADIUS_ARCSEC = 1.5
 # 0.8, north-up; issue #65 control test, PyAutoReduce#91). Worst line at the
 # detector-column angle, as a fraction of the cutout median:
 #   slacs1430+4105  0.79  stripe through the lens      -> flagged
-#   slacs0946+1006  0.80  stripe 0.15" from the centre -> flagged
+#   slacs0946+1006  0.78  stripe through the lens      -> flagged
 #   slacs0252+0039  1.00  stripe misses the 1.5" region -> clean
-# A real stripe (one exposure of four lost, smoothed by pixfrac) sits at
-# 0.79-0.82 and a clean region near 1.0, so 0.9 separates them with room on
+# A real stripe (one exposure of four lost, smoothed by pixfrac) sits near
+# 0.8 and a clean region near 1.0, so 0.9 separates them with room on
 # both sides. Still recorded, never raised: three lenses calibrate a
 # threshold, not a guard that refuses data.
 LOCAL_WEIGHT_DEFICIT_LIMIT = 0.9
@@ -96,10 +96,16 @@ def local_weight_deficit(
     from the cutout +x axis.
 
     A line is the band of pixels whose centres lie within half a pixel of
-    it, binned by perpendicular offset from the science centre. No
-    interpolation: resampling would blend a thin stripe into its neighbours
-    and hide part of its depth. At 0 and 90 deg a band is exactly one image
-    row or column.
+    it, binned by perpendicular offset from the science centre, at two band
+    phases half a pixel apart. No interpolation: resampling would blend a
+    thin stripe into its neighbours and read it shallower than it is. At 0
+    and 90 deg a band is exactly one image row or column.
+
+    The worst line is reported as ``min_line_axis`` ("row", "column" or
+    "detector") and ``min_line_angle_deg``. A row or column carries its
+    image index in ``min_line_index``; a detector line carries
+    ``min_line_offset_px`` instead, its perpendicular offset in pixels from
+    the science centre (``min_line_index`` is then None).
     """
     wht = np.asarray(wht, dtype=float)
     if wht.ndim != 2:
@@ -134,26 +140,38 @@ def local_weight_deficit(
 
     min_line_ratio = np.inf
     min_line_axis, min_line_index, min_line_angle = None, None, None
+    min_line_offset = None
     for angle in angles:
         if angle == 0.0:
             # Rows: indexed by image row, as the axis-aligned test always was.
-            line_id, name = ys, "row"
+            bandings = [(ys, "row", None)]
         elif angle == 90.0:
-            line_id, name = xs, "column"
+            bandings = [(xs, "column", None)]
         else:
             phi = np.radians(angle)
             offset = -dx * np.sin(phi) + dy * np.cos(phi)
-            # floor(s + 0.5), not np.round: banker's rounding would merge the
-            # bands at -0.5 and +0.5 into one line.
-            line_id, name = np.floor(offset + 0.5).astype(int), "detector"
-        science_ids = line_id[science]
-        for index in np.unique(science_ids):
-            values = science_weights[science_ids == index]
-            ratio = float(np.median(values) / median_all)
-            if ratio < min_line_ratio:
-                min_line_ratio = ratio
-                min_line_axis, min_line_index = name, int(index)
-                min_line_angle = angle
+            # Two band phases half a pixel apart. With one phase, a stripe
+            # one pixel wide lying half a pixel off a band's centre splits
+            # evenly between two bands and neither median sees it; with two,
+            # one band always holds >= 3/4 of the stripe. floor(), not
+            # np.round, whose banker's rounding would merge bands.
+            bandings = [
+                (np.floor(offset + 0.5).astype(int), "detector", 0.0),
+                (np.floor(offset).astype(int), "detector", 0.5),
+            ]
+        for line_id, name, phase in bandings:
+            science_ids = line_id[science]
+            for index in np.unique(science_ids):
+                values = science_weights[science_ids == index]
+                ratio = float(np.median(values) / median_all)
+                if ratio < min_line_ratio:
+                    min_line_ratio = ratio
+                    min_line_axis, min_line_angle = name, angle
+                    if phase is None:
+                        min_line_index, min_line_offset = int(index), None
+                    else:
+                        min_line_index = None
+                        min_line_offset = float(index) + phase
 
     return {
         "science_median_ratio": science_median_ratio,
@@ -161,6 +179,7 @@ def local_weight_deficit(
         "min_line_axis": min_line_axis,
         "min_line_index": min_line_index,
         "min_line_angle_deg": min_line_angle,
+        "min_line_offset_px": min_line_offset,
         "line_angles_deg": angles,
         "radius_arcsec": radius_arcsec,
         "n_science_pixels": int(science.sum()),

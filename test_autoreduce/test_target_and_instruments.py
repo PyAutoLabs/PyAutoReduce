@@ -7,7 +7,8 @@ from autoreduce.target import TargetSpec
 class TestTargetSpec:
     def test_defaults_match_design_doc(self):
         spec = TargetSpec(name="lens", ra=2.0, dec=-0.1)
-        assert spec.final_scale == 0.05
+        # None = the instrument's recommended scale, resolved by reduce_target.
+        assert spec.final_scale is None
         assert spec.final_pixfrac == 0.8
         assert spec.cutout_shape == (281, 281)
         assert spec.psf_shape == (21, 21)
@@ -55,6 +56,90 @@ class TestTargetSpec:
     def test_invalid_psf_star_pass_rejected(self):
         with pytest.raises(ValueError, match="psf_star_pass"):
             TargetSpec(name="x", ra=0.0, dec=0.0, psf_star_pass="always")
+
+
+class TestFinalScaleResolution:
+    """An unset final_scale drizzles at the adapter's recommended scale and
+    reduction.json says where the scale came from."""
+
+    @staticmethod
+    def _reduce_stubbed(monkeypatch, tmp_path, spec):
+        import json
+
+        from autoreduce import pipeline
+        from autoreduce.drizzle.combine import drizzle_kwargs_for
+
+        seen = {}
+
+        def combine(ctx):
+            # The AstroDrizzle keyword set the real combine stage would run.
+            seen["kwargs"] = drizzle_kwargs_for(ctx.spec, ctx.adapter, 2)
+            seen["spec"] = ctx.spec
+            return None, None, None, 1.0
+
+        for stage in (
+            "_acquire", "_align", "_ground_prepare", "_inject",
+            "_package", "_package_frames", "_evict",
+        ):
+            monkeypatch.setattr(pipeline, stage, lambda *a, **k: None)
+        monkeypatch.setattr(pipeline, "_combine", combine)
+        monkeypatch.setattr(pipeline, "_noise", lambda *a, **k: None)
+        monkeypatch.setattr(pipeline, "_psf", lambda *a, **k: (None, None))
+
+        pipeline.reduce_target(
+            spec, cache_root=tmp_path / "cache", output_root=tmp_path / "out"
+        )
+        record = json.loads(
+            (tmp_path / "out" / spec.name / "reduction.json").read_text()
+        )
+        return seen, record
+
+    def test_wfc3_ir_default_drizzles_at_the_adapter_scale(
+        self, monkeypatch, tmp_path
+    ):
+        spec = TargetSpec(
+            name="ir", ra=43.0, dec=-1.0, instrument="wfc3_ir", filter_name="F160W"
+        )
+        seen, record = self._reduce_stubbed(monkeypatch, tmp_path, spec)
+        assert seen["kwargs"]["final_scale"] == pytest.approx(0.065)
+        assert seen["spec"].final_scale == pytest.approx(0.065)
+        assert record["target"]["final_scale"] == pytest.approx(0.065)
+        assert record["final_scale_source"] == "adapter"
+
+    def test_explicit_scale_is_the_user_dial(self, monkeypatch, tmp_path):
+        spec = TargetSpec(
+            name="ir", ra=43.0, dec=-1.0, instrument="wfc3_ir",
+            filter_name="F160W", final_scale=0.08,
+        )
+        seen, record = self._reduce_stubbed(monkeypatch, tmp_path, spec)
+        assert seen["kwargs"]["final_scale"] == pytest.approx(0.08)
+        assert record["target"]["final_scale"] == pytest.approx(0.08)
+        assert record["final_scale_source"] == "user"
+
+    @pytest.mark.parametrize(
+        "key, scale",
+        [("acs_wfc", 0.05), ("wfc3_uvis", 0.0396), ("wfc3_ir", 0.065),
+         ("nircam_sw", 0.03), ("nircam_lw", 0.06),
+         ("nirc2_narrow", 0.010), ("nirc2_wide", 0.040)],
+    )
+    def test_resolve_takes_each_adapters_recommendation(self, key, scale):
+        spec, source = TargetSpec(
+            name="x", ra=1.0, dec=1.0, instrument=key
+        ).resolve_final_scale(instruments.get(key))
+        assert spec.final_scale == pytest.approx(scale)
+        assert source == "adapter"
+
+    def test_unresolved_spec_drizzle_kwargs_use_the_adapter_scale(self):
+        from autoreduce.drizzle.combine import drizzle_kwargs_for
+
+        spec = TargetSpec(name="x", ra=1.0, dec=1.0, instrument="wfc3_ir")
+        kwargs = drizzle_kwargs_for(spec, instruments.get("wfc3_ir"), 2)
+        assert kwargs["final_scale"] == pytest.approx(0.065)
+
+    @pytest.mark.parametrize("bad", [0.0, -0.05])
+    def test_non_positive_scale_rejected(self, bad):
+        with pytest.raises(ValueError, match="final_scale"):
+            TargetSpec(name="x", ra=1.0, dec=1.0, final_scale=bad)
 
 
 class TestInstrumentRegistry:

@@ -108,7 +108,7 @@ median-combine baseline), final drizzle of all exposures onto one grid.
 
 | Parameter | Value | Why we deviate |
 |-----------|-------|----------------|
-| `final_scale` | 0.05″/pix | SLACS convention; matches every existing modeling dataset and the source-plane resolution regime lens models are calibrated in |
+| `final_scale` | 0.05″/pix (ACS/WFC; unset = the instrument adapter's `recommended_final_scale`, recorded in `reduction.json` as `final_scale_source`) | SLACS convention; matches every existing modeling dataset and the source-plane resolution regime lens models are calibrated in |
 | `final_rot` | 0 (north-up) | uniform orientation across samples simplifies masks, position angles, and cross-dataset comparison |
 | `final_wht_type` | `IVM` | inverse-variance weights are what stage 4's noise map needs |
 | `final_pixfrac` | **user-facing dial**, default 0.8 | the literature genuinely disagrees — SLACS V used no drizzle at all (bilinear rectification, see below), SLACS IX MultiDrizzled with an unstated pixfrac, Bayer et al. used pixfrac 1.0, SLACS's WFPC2 additions 0.6 — so pixfrac (with `final_kernel`) is first-class configuration, not a buried default. Smaller pixfrac *reduces* correlated noise (R at s=1: 1.50 @ p=1.0, 1.364 @ p=0.8, 1.25 @ p=0.6) at the cost of coverage uniformity; the pipeline reports the STScI weight-uniformity diagnostic (WHT RMS/median over the cutout, ≲0.2 required; spike measured 0.066 at p=0.8 for 7 exposures) and the resulting R with every reduction, so the choice is auditable per dataset |

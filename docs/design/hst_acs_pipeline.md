@@ -229,13 +229,19 @@ sigma_i = sqrt( N_i / W_i + sigma_sky^2 )        # per pixel i
   blank sky. The default (`"empirical"`) ships
 
   ```
-  sigma_i = sqrt( k^2 / W_i + max(N_i, 0) / t_exp )
+  sigma_i = sqrt( k^2 / W_i + max(N_i - S, 0) / t_exp )
   ```
 
   with `k` = `sigma_5` / RMS of `1/sqrt(W)`, pooled over blank-sky blocks of
   the full mosaic (sources masked, a 6″ circle on the target excluded,
   near-uniform full-depth weight only; `measure_background_scale` in
-  `autoreduce/noise/rms.py`). `k` scales the background term only. Fewer than
+  `autoreduce/noise/rms.py`). `k` scales the background term only. `S` is the
+  residual sky pedestal AstroDrizzle's `globalmin+match` leaves, the median of
+  the same blank-sky pixels: sky photons are not source photons, and their
+  noise is already in `1/W`. Without `S` the blank-sky map sat 1.0 to 3.1%
+  above the background term on the three SLACS mosaics; with it, 0.5 to 0.7%
+  (`"ivm"` subtracts `S` too; `reduction.json` records it as
+  `noise.source_sky_level`; the data are not changed). Fewer than
   200 clean 20 x 20 px blocks raises; `"ivm"` (k = 1) is the explicit opt-out.
   `"ivm_times_r"` is the pre-2026-12 recipe, `R x sqrt(N/t + 1/W)` with R the
   Casertano et al. (2000) factor, kept so existing datasets stay

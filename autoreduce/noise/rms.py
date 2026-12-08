@@ -3,13 +3,25 @@ RMS noise-map construction (design doc stage 4).
 
 HST AstroDrizzle path (``TargetSpec.noise_calibration``):
 
-    "empirical" (default)   sigma_i = sqrt( k^2 / W_i + max(N_i, 0) / t_exp )
-    "ivm"                   sigma_i = sqrt(       1 / W_i + max(N_i, 0) / t_exp )
+    "empirical" (default)   sigma_i = sqrt( k^2 / W_i + max(N_i - S, 0) / t_exp )
+    "ivm"                   sigma_i = sqrt(       1 / W_i + max(N_i - S, 0) / t_exp )
     "ivm_times_r"           sigma_i = R * sqrt(   1 / W_i + max(N_i, 0) / t_exp )
 
-with N_i the sky-subtracted source counts/s in pixel i, t_exp the total
+with N_i the counts/s of the sky-subtracted mosaic in pixel i, t_exp the total
 exposure time, W_i the IVM drizzle weight and R the Casertano et al. (2000)
 factor for the drizzle pixfrac and scale.
+
+S is the residual sky pedestal: the median of the blank-sky pixels that
+`measure_background_scale` selects (``sky_level``). AstroDrizzle's
+``skymethod="globalmin+match"`` leaves a small positive pedestal, and sky
+photons are not source photons: their noise is already in the weight-map
+term. Without S the source term counted the pedestal on every blank-sky
+pixel. On the three SLACS mosaics (pedestal 0.0066, 0.0091, 0.0022 e-/s)
+the blank-sky map sat 1.4%, 3.1% and 1.0% above the background term alone;
+with S it sits 0.5 to 0.7% above, the positive half of the background noise
+that ``max(., 0)`` keeps. A 2D sky (photutils Background2D, 128 px boxes)
+gained nothing over the single level. "ivm_times_r" keeps the legacy recipe
+bit for bit (no S). The shipped data are not changed.
 
 ``k`` (`measure_background_scale`) is measured on blank sky of the full
 mosaic: the ratio of the uncorrelated-equivalent noise from 5 x 5 block sums
@@ -70,6 +82,7 @@ def noise_map_from(
     exptime: float,
     correlated_noise_factor: float = 1.0,
     background_scale: float = 1.0,
+    sky_level: float = 0.0,
 ) -> np.ndarray:
     """
     Per-pixel RMS from a cps science mosaic and its IVM weight map.
@@ -77,6 +90,9 @@ def noise_map_from(
     ``background_scale`` (k) multiplies the background term ``1/sqrt(W)``
     only; ``correlated_noise_factor`` (R) multiplies the whole RMS. The
     HST modes use one or the other, never both (module docstring).
+    ``sky_level`` (S, counts/s) is subtracted from ``sci`` before the source
+    Poisson term ``max(sci - S, 0) / t`` is formed, so a residual sky
+    pedestal is not counted as source flux.
 
     Zero/negative/NaN weights are propagated as NaN; callers packaging a
     cutout must fail loudly if any land inside it (`assert_finite_within`),
@@ -94,10 +110,12 @@ def noise_map_from(
         raise ValueError(
             f"background scale must be positive and finite: {background_scale}"
         )
+    if not np.isfinite(sky_level):
+        raise ValueError(f"sky level must be finite: {sky_level}")
 
     with np.errstate(divide="ignore", invalid="ignore"):
         var_bkg = np.where(wht > 0.0, background_scale**2 / wht, np.nan)
-    var_src = np.clip(sci, 0.0, None) / exptime
+    var_src = np.clip(sci - sky_level, 0.0, None) / exptime
     return correlated_noise_factor * np.sqrt(var_src + var_bkg)
 
 
@@ -369,7 +387,9 @@ def measure_background_scale(
     a 20 x 20 block holds only 16 sums of 5 x 5, and the median of so noisy
     a ratio reads about 2% low.
 
-    Also returned (provenance and cross-checks, not used for k): pixel RMS,
+    Also returned: ``sky_level``, the median of the kept blank-sky pixels
+    (the residual sky pedestal the source Poisson term subtracts, see
+    `noise_map_from`), and, for provenance and cross-checks: pixel RMS,
     ``sigma_5`` and ``sigma_10`` in data units, adjacent-pixel correlation,
     and the correlation factor from the pooled blank-sky autocorrelation —
     summed flat over lags within 3 px, and with the 5 x 5-sum triangle
@@ -458,6 +478,7 @@ def measure_background_scale(
 
     return {
         "background_scale": k,
+        "sky_level": float(np.median(s)),
         "n_blocks": n_blocks,
         "block_size_pix": block,
         "sum_size_pix": sum_size,

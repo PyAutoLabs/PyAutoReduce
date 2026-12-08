@@ -74,6 +74,20 @@ class TestMeasureBackgroundScale:
         )
         assert out["background_scale"] == pytest.approx(k_true, rel=0.02)
 
+    @pytest.mark.parametrize("pedestal", [-0.3, 0.0, 0.4])
+    def test_sky_level_is_the_blank_sky_pedestal(self, pedestal):
+        sci, wht, _ = _field(1.12)
+        flat = measure_background_scale(
+            sci, wht, (500, 500), PIXEL_SCALE, source_mask=_no_sources(sci.shape)
+        )
+        out = measure_background_scale(
+            sci + pedestal, wht, (500, 500), PIXEL_SCALE,
+            source_mask=_no_sources(sci.shape),
+        )
+        assert out["sky_level"] == pytest.approx(pedestal, abs=0.01)
+        # A constant pedestal does not move k (blocks are mean-subtracted).
+        assert out["background_scale"] == pytest.approx(flat["background_scale"], rel=1e-9)
+
     def test_sigma_5_and_autocorrelation_match_truth(self):
         sci, wht, truth = _field(1.12, edge=0.1)
         out = measure_background_scale(
@@ -205,6 +219,22 @@ class TestNoiseMapBackgroundScale:
         )
         assert bkg[0, 0] == pytest.approx(k / 2.0)
 
+    def test_sky_level_shifts_the_source_term_only(self):
+        sci, wht = self._arrays()
+        out = noise_map_from(sci, wht, 100.0, background_scale=1.12, sky_level=2.0)
+        expected = noise_map_from(sci - 2.0, wht, 100.0, background_scale=1.12)
+        np.testing.assert_array_equal(out, expected)
+        # Blank sky at the pedestal: background term alone, exactly.
+        bkg = noise_map_from(
+            np.full((1, 1), 0.3), np.full((1, 1), 4.0), 1.0, sky_level=0.3
+        )
+        assert bkg[0, 0] == pytest.approx(0.5)
+
+    @pytest.mark.parametrize("bad", [np.nan, np.inf])
+    def test_bad_sky_level_raises(self, bad):
+        with pytest.raises(ValueError, match="sky level"):
+            noise_map_from(np.zeros((2, 2)), np.ones((2, 2)), 1.0, sky_level=bad)
+
     @pytest.mark.parametrize("bad", [0.0, -1.0, np.nan, np.inf])
     def test_bad_scale_raises(self, bad):
         with pytest.raises(ValueError, match="background scale"):
@@ -229,7 +259,7 @@ class TestNoiseStageModes:
 
     R = 1.3636363636363635
 
-    def _run(self, mode, shape=(800, 800), k_true=1.12):
+    def _run(self, mode, shape=(800, 800), k_true=1.12, pedestal=0.0):
         from astropy.wcs import WCS
 
         from autoreduce import instruments
@@ -251,6 +281,7 @@ class TestNoiseStageModes:
         w.wcs.crpix = [shape[1] / 2 + 1, shape[0] / 2 + 1]
         w.wcs.cdelt = [-PIXEL_SCALE / 3600.0, PIXEL_SCALE / 3600.0]
         sci, wht, _ = _field(k_true, shape=shape)
+        sci = sci + pedestal
         noise = _noise(ctx, sci, wht, 2096.0, w.to_header())
         return sci, wht, noise, ctx.record["noise"]
 
@@ -262,19 +293,42 @@ class TestNoiseStageModes:
         assert rec["correlated_noise_factor"] == 1.0
         assert rec["casertano_r_reference"] == self.R
         assert rec["blank_sky"]["background_scale"] == k
+        sky = rec["source_sky_level"]
+        assert sky == rec["blank_sky"]["sky_level"]
         assert np.array_equal(
-            noise, noise_map_from(sci, wht, 2096.0, background_scale=k), equal_nan=True
+            noise,
+            noise_map_from(sci, wht, 2096.0, background_scale=k, sky_level=sky),
+            equal_nan=True,
         )
 
     def test_ivm(self):
         sci, wht, noise, rec = self._run("ivm")
         assert rec["background_scale"] == 1.0 and rec["correlated_noise_factor"] == 1.0
-        assert np.array_equal(noise, _old_recipe(sci, wht, 2096.0, 1.0), equal_nan=True)
+        sky = rec["source_sky_level"]
+        assert sky == rec["blank_sky"]["sky_level"]
+        assert np.array_equal(
+            noise, _old_recipe(sci - sky, wht, 2096.0, 1.0), equal_nan=True
+        )
         assert "background_scale" in rec["blank_sky"]  # measured for the record
 
+    @pytest.mark.parametrize("mode", ["empirical", "ivm"])
+    def test_sky_pedestal_is_not_counted_as_source(self, mode):
+        """
+        A residual sky pedestal (the SLACS mosaics keep 0.002 to 0.009 e-/s
+        after globalmin+match) is measured on blank sky and taken out of the
+        source Poisson term: the map is the one the pedestal-free field gets,
+        to the precision of the measured level.
+        """
+        pedestal = 0.5  # in units of the field's pixel noise
+        sci, _, noise, rec = self._run(mode, pedestal=pedestal)
+        assert rec["source_sky_level"] == pytest.approx(pedestal, abs=0.01)
+        _, _, clean, _ = self._run(mode)
+        np.testing.assert_allclose(noise, clean, rtol=2e-3)
+
     def test_ivm_times_r_reproduces_old_output(self):
-        sci, wht, noise, rec = self._run("ivm_times_r")
+        sci, wht, noise, rec = self._run("ivm_times_r", pedestal=0.5)
         assert rec["correlated_noise_factor"] == self.R
+        assert rec["source_sky_level"] == 0.0  # legacy recipe: no sky term
         assert np.array_equal(
             noise, _old_recipe(sci, wht, 2096.0, self.R), equal_nan=True
         )
@@ -286,4 +340,5 @@ class TestNoiseStageModes:
     def test_ivm_modes_record_the_failed_measurement_and_continue(self):
         _, _, noise, rec = self._run("ivm", shape=(240, 240))
         assert "measurement_failed" in rec["blank_sky"]
+        assert rec["source_sky_level"] == 0.0
         assert np.isfinite(noise).all()

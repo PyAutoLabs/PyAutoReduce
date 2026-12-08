@@ -446,6 +446,184 @@ def test_provenance_record(tmp_path):
     assert "astropy" in payload["software"]
     assert payload["written_at"].endswith("Z")
 
+    assert "crds" in payload["software"]
+    # A git checkout pins the code; a wheel install records None.
+    commit = payload["software"]["autoreduce_git_commit"]
+    assert commit is None or len(commit) == 40
+
+
+
+def test_git_state_ignores_a_repository_that_does_not_track_the_package(tmp_path):
+    import subprocess
+
+    from autoreduce.package.provenance import _git_state
+
+    # A wheel installed into a virtualenv inside someone else's repository.
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    site = tmp_path / ".venv" / "autoreduce" / "package"
+    site.mkdir(parents=True)
+    (site / "provenance.py").write_text("")
+    assert _git_state(site) == {"commit": None, "dirty": None}
+    assert _git_state(tmp_path.parent) == {"commit": None, "dirty": None}
+
+def _synthetic_flc(path, rootname, postarg1, mdrizsky, ctx="hst_1377.pmap"):
+    """A two-chip ACS/WFC-like FLC with the headers the record reads."""
+    from astropy.io import fits
+
+    primary = fits.PrimaryHDU()
+    h0 = primary.header
+    h0["ROOTNAME"] = rootname
+    h0["ASN_ID"] = "J9OP14010"
+    h0["EXPTIME"] = 524.0
+    h0["DATE-OBS"] = "2006-11-03"
+    h0["TIME-OBS"] = "03:04:51"
+    h0["POSTARG1"] = postarg1
+    h0["POSTARG2"] = -0.116668
+    h0["PATTERN1"] = "ACS-WFC-DITHER-BOX"
+    h0["PATTSTEP"] = 1
+    h0["FILTER1"] = "CLEAR1L"
+    h0["FILTER2"] = "F814W"
+    h0["CRDS_CTX"] = ctx
+    h0["CRDS_VER"] = "14.1.0, b11.4.0, 64d96076"
+    h0["BIASFILE"] = "jref$a1b2c3d4j_bia.fits"
+    h0["IDCTAB"] = "jref$4bb1536oj_idc.fits"
+    h0["ASN_TAB"] = "j9op14010_asn.fits"
+    hdus = [primary]
+    for extver, chip in ((1, 2), (2, 1)):
+        sci = fits.ImageHDU(np.zeros((4, 4), np.float32), name="SCI", ver=extver)
+        sci.header["CCDCHIP"] = chip
+        sci.header["ORIENTAT"] = -73.587
+        sci.header["WCSNAME"] = "IDC_4bb1536oj-FIT_REL_GSC242"
+        sci.header["MDRIZSKY"] = mdrizsky + extver
+        sci.header["PHOTFLAM"] = 7.1313412e-20
+        hdus.append(sci)
+        hdus.append(fits.ImageHDU(np.zeros((4, 4), np.int16), name="DQ", ver=extver))
+    fits.HDUList(hdus).writeto(path)
+    return path
+
+
+def test_exposure_facts_read_from_the_exposure_headers(tmp_path):
+    import json
+
+    from autoreduce.package.provenance import exposure_facts
+
+    paths = [
+        _synthetic_flc(tmp_path / "a_flc.fits", "j9op14ohq", -0.061869, 87.0),
+        _synthetic_flc(tmp_path / "b_flc.fits", "j9op14oiq", 0.06, 90.0),
+    ]
+    facts = exposure_facts(paths)
+    json.dumps(facts)  # JSON-safe as written to reduction.json
+    assert [f["rootname"] for f in facts] == ["j9op14ohq", "j9op14oiq"]
+    first = facts[0]
+    assert first["file"] == "a_flc.fits"
+    assert first["asn_id"] == "J9OP14010"
+    assert first["exptime"] == 524.0
+    assert first["postarg1"] == pytest.approx(-0.061869)
+    assert first["postarg2"] == pytest.approx(-0.116668)
+    assert first["orientat"] == pytest.approx(-73.587)
+    assert first["wcsname"] == "IDC_4bb1536oj-FIT_REL_GSC242"
+    assert [c["mdrizsky"] for c in first["chips"]] == [88.0, 89.0]
+    assert [c["ccdchip"] for c in first["chips"]] == [2, 1]
+
+
+def test_exposure_facts_record_missing_keys_as_none(tmp_path):
+    from astropy.io import fits
+
+    from autoreduce.package.provenance import exposure_facts
+
+    path = tmp_path / "bare.fits"
+    fits.HDUList(
+        [fits.PrimaryHDU(), fits.ImageHDU(np.zeros((2, 2)), name="SCI")]
+    ).writeto(path)
+    (fact,) = exposure_facts([path])
+    assert fact["postarg1"] is None and fact["orientat"] is None
+    assert fact["chips"] == [
+        {"extver": 1, "ccdchip": None, "mdrizsky": None, "photflam": None}
+    ]
+
+
+def test_calibration_state_records_crds_and_photometry(tmp_path):
+    from astropy.io import fits
+
+    from autoreduce.package.provenance import calibration_state
+
+    paths = [
+        _synthetic_flc(tmp_path / "a_flc.fits", "j9op14ohq", 0.0, 87.0),
+        _synthetic_flc(tmp_path / "b_flc.fits", "j9op14oiq", 0.0, 90.0),
+    ]
+    mosaic = fits.Header()
+    mosaic["PHOTFLAM"] = 7.131341675e-20
+    mosaic["PHOTPLAM"] = 8045.1919
+    mosaic["PHOTZPT"] = -21.1
+    state = calibration_state(paths, mosaic_header=mosaic, references_synced=True)
+    assert state["crds_context"] == "hst_1377.pmap"
+    assert state["crds_version"].startswith("14.1.0")
+    assert state["references_synced"] is True
+    assert state["photflam"] == pytest.approx(7.131341675e-20)
+    assert state["photplam"] == pytest.approx(8045.1919)
+    assert state["photzpt"] == pytest.approx(-21.1)
+    assert state["photmode"] is None
+    refs = state["bestrefs"]["a_flc.fits"]
+    assert refs == {
+        "BIASFILE": "jref$a1b2c3d4j_bia.fits",
+        "IDCTAB": "jref$4bb1536oj_idc.fits",
+    }
+
+
+def test_calibration_state_lists_disagreeing_contexts(tmp_path):
+    from autoreduce.package.provenance import calibration_state
+
+    paths = [
+        _synthetic_flc(tmp_path / "a_flc.fits", "a", 0.0, 1.0, ctx="hst_1377.pmap"),
+        _synthetic_flc(tmp_path / "b_flc.fits", "b", 0.0, 1.0, ctx="hst_1380.pmap"),
+    ]
+    state = calibration_state(paths)
+    assert state["crds_context"] == ["hst_1377.pmap", "hst_1380.pmap"]
+    assert state["photflam"] is None
+
+
+def _acs_mosaic_header():
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.crval = [146.76, 10.1]
+    wcs.wcs.crpix = [50.5, 50.5]
+    wcs.wcs.cdelt = [-0.05 / 3600, 0.05 / 3600]
+    header = wcs.to_header()
+    header["BUNIT"] = "ELECTRONS/S"
+    header["INSTRUME"] = "ACS"
+    header["DETECTOR"] = "WFC"
+    header["FILTER1"] = "CLEAR1L"
+    header["FILTER2"] = "F814W"
+    header["PHOTFLAM"] = 7.131341675e-20
+    assert "FILTER" not in header and isinstance(header, fits.Header)
+    return header
+
+
+def test_cutout_header_keeps_the_acs_filter():
+    from autoreduce.package.cutout import make_cutout
+
+    header = _acs_mosaic_header()
+    _, out, _ = make_cutout(np.zeros((100, 100)), header, 146.76, 10.1, (20, 20))
+    assert out["FILTER2"] == "F814W"
+    assert out["FILTER1"] == "CLEAR1L"
+    assert out["DETECTOR"] == "WFC"
+    assert out["PHOTFLAM"] == pytest.approx(7.131341675e-20)
+
+
+def test_psf_header_names_instrument_filter_and_method():
+    from autoreduce.package.cutout import psf_header
+
+    out = psf_header(_acs_mosaic_header(), 0.05, "epsf-tier1")
+    assert out["FILTER2"] == "F814W"
+    assert out["INSTRUME"] == "ACS"
+    assert out["PIXSCALE"] == pytest.approx(0.05)
+    assert out["PSFMETH"] == "epsf-tier1"
+    assert "CTYPE1" not in out  # a kernel, not a sky image
+    assert "PSFMETH" not in psf_header(_acs_mosaic_header(), 0.05)
+
 
 def test_mast_query_hygiene():
     from autoreduce.acquire.mast import is_direct_observation

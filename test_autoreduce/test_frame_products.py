@@ -392,6 +392,11 @@ class TestPipelinePlumbing:
         monkeypatch.setattr(
             pipeline_mod, "_evict", lambda *a, **k: order.append("evict")
         )
+        monkeypatch.setattr(
+            pipeline_mod,
+            "_record_exposure_state",
+            lambda ctx, header: order.append("exposure_state"),
+        )
 
         def fake_frames(
             exposures, spec, adapter, out_dir, driz_cr_run, source_note=None
@@ -417,6 +422,10 @@ class TestPipelinePlumbing:
         order, record = self._run_pipeline(monkeypatch, tmp_path, frame_products=True)
         assert order.index("frames") == order.index("package") + 1
         assert order.index("frames") < order.index("evict")
+        # Exposure facts are read straight after the science drizzle wrote
+        # MDRIZSKY, before the PSF star pass can drizzle the inputs again.
+        assert order.index("exposure_state") == order.index("combine") + 1
+        assert order.index("exposure_state") < order.index("psf")
         assert record["frames"]["n_chips_written"] == 2
         assert record["frames"]["driz_cr_run"] is True
         assert "frames/manifest.json" in record["package"]["products"]

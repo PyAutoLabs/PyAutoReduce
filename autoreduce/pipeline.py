@@ -31,6 +31,7 @@ from .instruments import InstrumentAdapter
 from .noise import rms as rms_mod
 from .package import cosmic_rays as cr_mod
 from .package import cutout as cutout_mod
+from .package import frame_facts as frame_facts_mod
 from .package import frames as frames_mod
 from .package import provenance as provenance_mod
 from .psf import epsf as epsf_mod
@@ -781,6 +782,14 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
         # Backend-agnostic: both backends stamp BUNIT on the mosaic header.
         "data_units": str(header.get("BUNIT", "unknown")),
     }
+    # The frame facts of the written products (docs/design/fits_contract.md),
+    # read back from the headers just written; additive, recorded not raised.
+    ctx.record["sky_frame"] = frame_facts_mod.mosaic_frame_record(
+        data_header,
+        noise_header,
+        combine_backend=ctx.adapter.combine_backend,
+        units=str(header.get("BUNIT", "unknown")),
+    )
 
 
 def _package_frames(ctx: _StageContext) -> None:

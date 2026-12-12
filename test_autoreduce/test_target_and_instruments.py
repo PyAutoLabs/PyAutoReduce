@@ -79,7 +79,7 @@ class TestFinalScaleResolution:
 
         for stage in (
             "_acquire", "_align", "_ground_prepare", "_inject",
-            "_package", "_package_frames", "_evict",
+            "_package", "_package_frames", "_evict", "_record_exposure_state",
         ):
             monkeypatch.setattr(pipeline, stage, lambda *a, **k: None)
         monkeypatch.setattr(pipeline, "_combine", combine)

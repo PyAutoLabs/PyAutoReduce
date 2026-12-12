@@ -1,0 +1,155 @@
+# FITS output contract
+
+What every FITS file PyAutoReduce writes promises about its sky frame, so a
+consumer never has to guess. Phase 1b of the `data-reduction` epic (rule R8,
+PyAutoReduce#103). It is the producer side of the `north-up-imaging-staged`
+epic (PyAutoMind `active/north_up_imaging_staged.md`, PyAutoArray#737), whose
+`orientation="wcs"` import in PyAutoArray reads these products.
+
+Enforced by `test_autoreduce/test_fits_contract.py` (pure astropy, no PyAuto*
+import, rule R2). The facts are recorded per dataset in `reduction.json` under
+`sky_frame` (`autoreduce/package/frame_facts.py`). The workspace guide
+`autoreduce_workspace/scripts/guides/fits_contract.py` loads a real reduction
+with `aa.Imaging.from_fits(..., orientation="wcs")`.
+
+## Mosaic products
+
+`data.fits` and `noise_map.fits` of every imaging reduction:
+
+- **North up, east left.** RA decreases along the columns (+x is west) and Dec
+  increases up the rows on disk (row 0 is the south edge). The celestial matrix
+  `[[east/dx, east/dy], [north/dx, north/dy]]` has CD1_1 < 0, CD2_2 > 0 and
+  no rotation: each off-diagonal term is below 1e-6 of the diagonal term in its
+  row or column, the same tolerance as PyAutoArray's
+  `orientation.WCS_ROTATION_TOLERANCE`. Real AstroDrizzle output carries
+  off-diagonal round-off of about 1e-22 degrees, far inside it.
+- **Full WCS.** `CTYPE1 = 'RA---TAN'`, `CTYPE2 = 'DEC--TAN'`, `CRVAL`, `CRPIX`
+  and the matrix. The package stage writes `Cutout2D.wcs.to_header()`, so the
+  matrix appears as `PCi_j` with `CDELTi` (CDELT = 1, PC in degrees), not as
+  `CDi_j` cards. The two forms describe the same matrix and astropy and
+  PyAutoArray read both. "CD1_1 < 0" in this document means the (1,1) element of
+  that matrix, in whichever form it is written.
+- **Identical across the HDUs of one dataset.** `data.fits` and
+  `noise_map.fits` are cut from one mosaic grid with one call each to
+  `make_cutout`, so their `CTYPE`, `CRVAL`, `CRPIX`, matrix and `RADESYS` are
+  equal, exactly. PyAutoArray's `check_companion_registered` relies on that.
+- **Units and pixel scale recorded.** `BUNIT` on both (ELECTRONS/S for HST and
+  Keck, MJy/sr for JWST); the pixel scale is the matrix, and
+  `reduction.json` records it in arcsec per pixel.
+- **Target near the centre.** The target RA/Dec lies in the central pixel of an
+  odd-shaped cutout (`Cutout2D` around `TargetSpec.ra/dec`).
+
+The **PSF products** (`psf.fits`, `psf_full.fits`, and Keck's
+`psf_candidate_*.fits`) are kernels, not sky images. They carry no WCS. Their
+rows and columns run the same way as `data.fits`, because they are built from
+stars on the same mosaic grid. `psf.fits` and `psf_full.fits` carry `PIXSCALE`
+and the instrument and filter cards. PyAutoArray's `orientation="wcs"` load
+gives a companion with no WCS the data's row order, which is right for these.
+
+### What each adapter writes
+
+| Adapter | Combine backend | Mosaic WCS | Conforms |
+|---|---|---|---|
+| `acs_wfc`, `wfc3_uvis`, `wfc3_ir` | AstroDrizzle | `final_rot=0` (passing it switches on `final_wcs`): a north-up, east-left TAN grid at `final_scale`. Checked on the cached `j0252+0039_f390w` (WFC3/UVIS) reduction: PC1_1 = -1.1e-5, PC2_2 = +1.1e-5, off-diagonals 3e-22 and 6e-22 | yes |
+| `nircam_sw`, `nircam_lw` | calwebb_image3 | `resample` with `rotation=0.0`: north-up TAN; the i2d SCI header is copied onto the sci/wht/err files | yes |
+| `nirc2_narrow` | nirc2_native | A TAN header with CD = diag(-s, +s) at CRVAL = target, CRPIX = grid centre, over pixels left in the detector orientation | **no**, see below |
+| `nirc2_wide` | nirc2_native | refuses to combine (no distortion solution) | n/a |
+| `legacy_surveys` | service cutout | the Legacy Surveys `fits-cutout` WCS passed through: CD cards, north-up, east-left (checked 2026-12-12) | yes, in practice |
+| `panstarrs` | service cutout | the PS1 skycell WCS passed through: positive `CDELTi` with old-style `PC001001 = -1`, north-up at the projection-cell reference pixel (checked 2026-12-12) | yes, in practice |
+| `sdss` | service frame cut | the SDSS frame's scan-aligned WCS passed through by `Cutout2D` | **no**, see below |
+| `alma` | visibilities | `(N, 2)` uv tables, no sky image | n/a |
+
+### Known deviations (not changed in this phase)
+
+1. **Keck/NIRC2 mosaics are mislabelled.** `drizzle/nirc2_combine.py` writes a
+   north-up, east-left WCS label, but the pixels keep the detector orientation:
+   the rotator angle (ROTPOSN/INSTANGL) is not applied, and CRVAL = target is
+   put at the grid centre by assumption rather than by locating the target
+   (`keck_ao.md`, open items). The header passes the `orientation="wcs"` checks,
+   so the import would accept it and treat it as north-up even though it is
+   not. `reduction.json` records `pixels_follow_wcs: false`, `conforms: false`
+   and a caveat. The real fix is to resample north-up using the rotator angle,
+   which changes output pixels; it needs the astrometric-parity numbers first.
+   Until then, do not load NIRC2 products with `orientation="wcs"`. The
+   conformance test marks both NIRC2 cases `xfail(strict=True)`.
+2. **SDSS survey cutouts are not north-up.** The fetcher cuts the SDSS frame
+   and keeps its scan-aligned, rotated WCS. The `orientation="wcs"` import
+   correctly refuses it. Survey cutouts are colour context, not modelling
+   inputs (`surveys.md`). Making them conform would mean reprojecting, which is
+   out of scope here. The test marks it `xfail(strict=True)`. `reduction.json`
+   records each band's frame under `sky_frame.bands`.
+
+## The `PYROWS` card: never written
+
+PyAutoReduce **never** writes `PYROWS`. Decided 2026-12-12 with the phase 1b
+plan.
+
+`PYROWS = 'NATIVE'` is PyAutoArray's record of its own writers
+(`autonerves.fitsable.stamp_native_rows`). It means "row 0 is the +y edge,
+already in memory order", and PyAutoArray's `orientation` module then loads the
+file unflipped and *refuses* `orientation="north_up"` or `"wcs"` on it, because
+flipping it would mirror it. A PyAutoReduce product is a standard FITS image:
+row 0 is the south edge and the WCS decides. Stamping `PYROWS` on it would be
+false and would block the very import the products are written for. The card
+records what happened inside PyAutoArray and never decides orientation on its
+own (review finding 2 of the north-up epic), so an external producer has no use
+for it. A file that PyAutoArray re-saves after a north-up load gets the card
+from PyAutoArray, which is correct.
+
+The conformance test asserts the card is absent from every product, and
+`reduction.json` records `pyrows_written: false`.
+
+## Frame products (`frame_products=True`)
+
+Per-exposure products (`frames/`) stay in the **detector frame**: rotated,
+possibly flipped, with non-square pixels (WFC3/IR is 0.1357" x 0.1214"). The
+north-up import refuses them by design, and they are not made to conform. They
+declare their frame in two places, and in no third convention:
+
+1. **The header WCS** of each frame cutout: the frame's own SIP WCS
+   (`package/frames.py`; the NPOL/D2IM lookup tables, about 0.1 px, are not
+   FITS-serialisable and are dropped).
+2. **The frames manifest** (`frames/manifest.json`): `target_pixel`, the target
+   projected through the full distortion model, plus, from joint-inversion
+   phase 1c, `registration.jacobian_arcsec_per_px` (the 2x2 Jacobian of sky
+   tangent offsets east and north with respect to native pixel offsets, at
+   `target_pixel`) and `registration.roll_deg` (relative to the reference
+   entry), with `MANIFEST_VERSION` 3. That work belongs to the joint-inversion
+   epic (PyAutoMind `draft/feature/autoreduce/joint_inversion_manifest_jacobian_roll.md`);
+   this contract cites it and does not implement it.
+
+The Jacobian's convention matches the mosaic matrix above
+(`[[east/dx, east/dy], [north/dx, north/dy]]`), in arcsec instead of degrees, so
+one consumer convention covers both. The consumer of frame products is
+`aa.DatasetModel` (joint-inversion phase 1b), not the north-up import: a frame
+product is never loaded with `orientation="wcs"`, which would refuse it anyway.
+
+Keck frame products (`package/keck_frames.py`) currently write no header WCS
+at all. Their registration is offset-based, in the manifest. Phase 6c of the
+data-reduction epic aligns the exposure-level products with this section.
+
+## Recognising legacy frames
+
+Datasets made before PyAutoReduce are not in this frame. B's F160W handoff
+(Science `development/reduce_hst_f160w/wiki/project/handoff_pyautoreduce.md`)
+measured two cases:
+
+- **Legacy SLACS** (F814W and the like): `rot90(north_up, 3)`, plus a roll of
+  1 to 3 pixels. In pixel terms, (y, x) in the north-up frame = (x, -y) in the
+  legacy frame. The legacy files have stripped headers, so nothing in the file
+  says so. Recognise them by cross-correlating against a PyAutoReduce reduction
+  of the same target at the four 90-degree rotations, allowing a small roll.
+- **Legacy F160W**: a free-angle affine, theta = 306.77 degrees, flipped. It is
+  not a multiple of 90 degrees, so score the orientation on residuals and scan
+  the angle freely.
+
+Expect rotated shears and subhalo positions between a legacy fit and a fit to a
+PyAutoReduce product. The north-up epic's phase 4 dataset audit lists the
+shipped real datasets to check one by one, among them slacs1430 and
+cosmos_web_ring. The workspace guide shows the recognition step.
+
+## Changing this contract
+
+A change to the frame of any product changes how PyAutoArray reads it. Update
+this document, the conformance test, and the "Linked epics" entry in
+PyAutoMind `active/north_up_imaging_staged.md` together.

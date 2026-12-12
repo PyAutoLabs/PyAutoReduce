@@ -15,6 +15,7 @@ from typing import Dict
 import numpy as np
 
 from ..instruments import SurveyCutoutAdapter
+from ..package import frame_facts as frame_facts_mod
 from ..target import TargetSpec
 from . import fetch as fetch_mod
 
@@ -41,6 +42,7 @@ def reduce_survey_target(
     fetched = fetcher(spec.ra, spec.dec, size, tuple(bands))
 
     products = []
+    band_frames = {}
     for band, payload in fetched.items():
         band_dir = out_dir / adapter.key / band
         band_dir.mkdir(parents=True, exist_ok=True)
@@ -51,6 +53,7 @@ def reduce_survey_target(
             payload["data"].astype(np.float32), header=header
         ).writeto(band_dir / "data.fits", overwrite=True)
         products.append(f"{adapter.key}/{band}/data.fits")
+        band_frames[band] = frame_facts_mod.frame_facts_from(header)
         if adapter.noise_available:
             noise = rms_from_invvar(payload["ivar"])
             fits.PrimaryHDU(
@@ -80,6 +83,15 @@ def reduce_survey_target(
                     "(docs/design/surveys.md phase 1)"
                 ),
             },
+        },
+        # Survey cutouts pass the service's WCS through unchanged, so their
+        # frame is the service's, recorded per band and not guaranteed
+        # north-up (docs/design/fits_contract.md, survey cutouts).
+        "sky_frame": {
+            "contract": frame_facts_mod.CONTRACT_DOC,
+            "contract_version": frame_facts_mod.CONTRACT_VERSION,
+            "pass_through": True,
+            "bands": band_frames,
         },
     }
     return record

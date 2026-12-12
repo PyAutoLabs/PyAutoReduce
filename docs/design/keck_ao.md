@@ -60,8 +60,12 @@ exists to diff, so the acceptance bar is the JWST-phase precedent —
    over the cutout; bad-pixel policy.
 2. PSF-candidate core FWHM in the ~65-70 mas range SHARP reports.
 3. Astrometric parity of ring features against HST imaging of the system.
-4. End-to-end PyAutoLens fit reproduces the published Einstein radius within
-   statistical errors — science invariance, as for SLACS.
+4. Bar 2 ("works in PyAutoLens"), measured downstream: a PyAutoLens fit
+   reproduces the published Einstein radius within statistical errors — science invariance, as for
+   SLACS. The fit runs outside PyAutoReduce (PyAutoReduce#102), in
+   autolens_workspace_test
+   `scripts/imaging/data_preparation/reduce_parity/b1938_lens_fit.py`.
+   Checks 1-3 stay in this library.
 
 Driver: `prototypes/b1938_keck_spike.py` (KOA query + reduction + checks 1-2);
 checks 3-4 complete after the first reduced dataset lands.

@@ -1,6 +1,6 @@
 # PyAutoReduce: Telescope Data for Galaxy and Lens Modeling
 
-**PyAutoReduce** prepares archival telescope observations for modeling with **PyAutoLens** and **PyAutoGalaxy**. Define your target and reduction settings, then produce the data, noise estimates and point spread functions needed for your analysis.
+**PyAutoReduce** turns archival telescope observations into modelling-ready FITS datasets: the data, a noise map and a point spread function. Define your target and reduction settings, and it writes the files your analysis reads. **PyAutoLens** and **PyAutoGalaxy** load these datasets directly, and any code that reads FITS can use them too.
 
 ## Getting Started
 

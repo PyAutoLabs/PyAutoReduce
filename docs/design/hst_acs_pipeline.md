@@ -420,10 +420,14 @@ and one awkward system):
    data ratio map (photometric parity + units answer), noise ratio map
    (weight semantics + correlated-noise answer), PSF FWHM/ellipticity
    comparison.
-3. Fit both reductions with the standard PyAutoLens SLaM-style model; the
-   inferred lens parameters (Einstein radius, slope proxies) must agree
-   within statistical errors. This is the acceptance test that matters —
+3. Bar 2 ("works in PyAutoLens"), measured downstream: fit both
+   reductions with the standard PyAutoLens SLaM-style model; the inferred lens parameters (Einstein
+   radius, slope proxies) must agree within statistical errors —
    *the reduction is correct when the science is invariant under it.*
+   PyAutoReduce never imports PyAutoLens (PyAutoReduce#102), so this fit
+   runs outside the library: the parity script is
+   `scripts/imaging/data_preparation/reduce_parity/slacs1430_parity_fit.py`
+   in autolens_workspace_test. Steps 1-2 stay in this library.
 4. Discrepancies are documented in this file's parity appendix (to be added),
    never silently absorbed.
 

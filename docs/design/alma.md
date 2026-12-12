@@ -102,13 +102,17 @@ implemented until needed.
 ## Validation anchor
 
 Project **2016.1.00282.S**, field **G09v1.40** (uids `A002_Xb9b1b9_X3046`,
-`A002_Xb99cbd_X2456`; spws 1, 2; width 240): `prototypes/alma_g09v140.py`
+`A002_Xb99cbd_X2456`; spws 1, 2; width 240): `alma_g09v140_spike.py`
 runs the visibility branch end-to-end on the calibrated MS and compares
 visibilities and uv_wavelengths **numerically** against the modeler's own
-exported files (he has offered them), then loads the packaged products with
-`al.Interferometer.from_fits` and checks a dirty-image reconstruction shows
-the source. The prototype accepts either an archive download or a local MS
-directory.
+exported files (he has offered them). That comparison stays in this
+library. Bar 2 ("works in PyAutoLens") is measured downstream: loading
+the packaged products with `al.Interferometer.from_fits` and checking a
+dirty-image reconstruction shows the source runs outside PyAutoReduce (PyAutoReduce#102), in
+autolens_workspace_test
+`scripts/imaging/data_preparation/reduce_parity/alma_g09v140_spike.py`
+(formerly `prototypes/alma_g09v140_spike.py` here). The script accepts either
+an archive download or a local MS directory.
 
 ## Open items
 

@@ -588,3 +588,39 @@ def test_saturated_core_pixel_is_masked_in_star_fits(tmp_path):
                                       star_ids=[f"s{i}" for i in range(len(STARS))])
     exp_keys = {k.split("/")[2] for k in res["stamps"] if k.startswith("ratio/exposure/")}
     assert "s0" not in exp_keys and len(exp_keys) == len(STARS) - 1
+
+
+# ---------------------------------------------------------------------------
+# RA wrap (PyAutoReduce#111, Astra finding 13)
+
+
+def test_mean_sky_position_across_the_ra_wrap():
+    m = st.mean_sky_position([(359.99999, 10.0), (0.00001, 10.0)], (0.0, 10.0))
+    assert min(m[0], 360.0 - m[0]) < 1e-9 and m[1] == pytest.approx(10.0, abs=1e-9)
+    m = st.mean_sky_position([(359.99999, -30.0), (0.00003, -30.00002)], (359.99999, -30.0))
+    assert m[0] == pytest.approx(0.00001, abs=1e-9) and m[1] == pytest.approx(-30.00001, abs=1e-9)
+    # Away from the wrap: the plain mean, to tangent-plane precision.
+    m = st.mean_sky_position([(150.0, 2.0), (150.0002, 2.0001)], (150.0, 2.0))
+    assert m == pytest.approx([150.0001, 2.00005], abs=1e-9)
+
+
+def test_aliasing_keeps_a_star_at_ra_zero(monkeypatch):
+    """A star on RA 0 whose exposure fits straddle the wrap keeps its drizzle stamp."""
+    import sys
+
+    monkeypatch.setattr(sys.modules[__name__], "CRVAL", (0.0, 2.0))
+    sigma = 2.0
+    stars = [(32.0, 32.0), (12.3, 14.7), (47.8, 41.9)]
+    exposures, mosaic, offsets = make_field(sigma, stars, seed=2)
+    radec = radec_of(stars)
+    res = st.aliasing_test(exposures, mosaic, radec, st.model_psf(GaussModel(sigma)),
+                           st.kernel_psf(drizzled_kernel(sigma, offsets)), native_scale=0.1,
+                           mosaic_scale=0.05, star_ids=["s0", "s1", "s2"], exposure_margin=2)
+    fitted_ra = []
+    for im in exposures:
+        for r in res["rows"]:
+            if r["kind"] == "exposure" and r["star"] == "s0" and r["image"] == im.name:
+                fitted_ra.append(im.pixel_to_world(r["x"] + r["dx"], r["y"] + r["dy"])[0][0])
+    assert min(fitted_ra) < 1.0 and max(fitted_ra) > 359.0  # the fits straddle RA 0
+    drz = {r["star"] for r in res["rows"] if r["kind"] == "drizzle"}
+    assert drz == {"s0", "s1", "s2"}

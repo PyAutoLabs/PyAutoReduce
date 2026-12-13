@@ -527,6 +527,29 @@ def _fit_on_image(image: Image, xy: np.ndarray, psf: PSF, half: int, margin: int
     return out
 
 
+def mean_sky_position(radec, centre) -> np.ndarray:
+    """
+    Mean of sky positions ``radec`` ((N, 2) degrees), taken in the gnomonic
+    tangent plane about ``centre`` (ra, dec) and projected back
+    (PyAutoReduce#111, Astra finding 13): a plain RA mean of 359.99999 and
+    0.00001 is 180. Returns ``[ra, dec]`` with RA in [0, 360).
+    """
+    p = np.radians(np.atleast_2d(np.asarray(radec, dtype=float)))
+    a0, d0 = np.radians(np.asarray(centre, dtype=float))
+    ra, dec = p[:, 0], p[:, 1]
+    cosc = np.sin(d0) * np.sin(dec) + np.cos(d0) * np.cos(dec) * np.cos(ra - a0)
+    xi = np.cos(dec) * np.sin(ra - a0) / cosc
+    eta = (np.cos(d0) * np.sin(dec) - np.sin(d0) * np.cos(dec) * np.cos(ra - a0)) / cosc
+    x, y = xi.mean(), eta.mean()
+    rho = np.hypot(x, y)
+    c = np.arctan(rho)
+    if rho == 0:
+        return np.degrees([a0 % (2 * np.pi), d0])
+    dec_m = np.arcsin(np.cos(c) * np.sin(d0) + y * np.sin(c) * np.cos(d0) / rho)
+    ra_m = a0 + np.arctan2(x * np.sin(c), rho * np.cos(d0) * np.cos(c) - y * np.sin(d0) * np.sin(c))
+    return np.array([np.degrees(ra_m) % 360.0, np.degrees(dec_m)])
+
+
 def aliasing_test(
     exposures: Optional[Iterable[Image]],
     mosaic: Image,
@@ -595,12 +618,13 @@ def aliasing_test(
         if not rows:
             exposure_skip = f"no star could be fitted on the {n_exposures} exposure chips"
 
-    # Drizzle positions: the mean fitted sky position on the exposures.
+    # Drizzle positions: the mean fitted sky position on the exposures,
+    # averaged in the tangent plane about the input position (RA-wrap safe).
     pos = radec.copy()
     if refine_positions:
         for i, sid in enumerate(ids):
             if fitted_radec[sid]:
-                pos[i] = np.mean(fitted_radec[sid], axis=0)
+                pos[i] = mean_sky_position(fitted_radec[sid], radec[i])
     ratio = native_scale / mosaic_scale
     half = int(np.ceil(ALIASING_HALF_NATIVE * ratio - 1e-9))
     drz_kw = dict(r_fit=R_FIT_NATIVE * ratio, r_core=R_CORE_NATIVE * ratio, r_peak=R_PEAK_NATIVE * ratio,

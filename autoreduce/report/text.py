@@ -548,6 +548,8 @@ def _psf_section(record: Dict) -> List[str]:
         bits.append(f"stars found on the {p.get('star_source_pass')} drizzle ({p.get('star_source_reason', '')})")
     if bits:
         lines.append("; ".join(bits) + ".")
+    if p.get("method") == "stdpsf":
+        lines += [""] + _stdpsf_lines(p)
     sel = p.get("star_selection") or {}
     if sel:
         lines.append("")
@@ -560,6 +562,31 @@ def _psf_section(record: Dict) -> List[str]:
         lines.append("")
         lines.append("The star selection was not recorded by this older reduction.")
     return lines + [""]
+
+
+def _stdpsf_lines(p: Dict) -> List[str]:
+    """The library PSF route (``psf_backend="stdpsf"``): which file, and the focus per exposure."""
+    lib = p.get("library") or {}
+    out = [f"STScI library PSF `{lib.get('file')}` (sha256 {str(lib.get('sha256'))[:12]}..., "
+           f"from {lib.get('source')}), drizzled at mosaic pixel {_fmt(p.get('psf_pixel'))} with the "
+           "science keywords, cosmic-ray steps off."]
+    fixed = p.get("library_fixed_focus") or {}
+    focus = p.get("focus") or {}
+    if fixed:
+        out.append(f"Focus: {focus.get('route')} (`{fixed.get('file')}`).")
+    per = p.get("focus_per_exposure") or {}
+    if per:
+        out.append(f"Focus fitted per exposure on {_fmt(focus.get('n_build_stars'))} build-half stars "
+                   "(the held-out half is not used):")
+        out.append("")
+        rows = []
+        for name in sorted(per):
+            r = per[name]
+            b = r.get("blend") or {}
+            rows.append((name, _fmt(r.get("focus_level")), f"{b.get('a')}/{b.get('b')} w={b.get('w')}",
+                         _fmt(r.get("n_stars")), r.get("assigned", "fitted")))
+        out += _table(("exposure", "focus level", "blend", "stars", "how"), rows)
+    return out
 
 
 def _validation_section(record: Dict, headline: Dict) -> List[str]:

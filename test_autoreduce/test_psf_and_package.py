@@ -150,9 +150,12 @@ class TestTierFailuresAreLoud:
         with pytest.raises(InsufficientStarsError, match="tier 2"):
             build_epsf(np.zeros((100, 100)), None, (21, 21), (61, 61))
 
-    def test_tier2_unimplemented_is_hard_stop(self):
+    def test_tier2_without_a_library_is_hard_stop(self):
+        from types import SimpleNamespace
+
+        spec = SimpleNamespace(name="lens", filter_name="F200W")
         with pytest.raises(ModelPSFUnavailableError, match="hard stop"):
-            model_psf("lens", "F814W", (21, 21), (61, 61))
+            model_psf([], spec, SimpleNamespace(key="nircam"), None, None)
 
 
 class TestStarredTier1bSeam:

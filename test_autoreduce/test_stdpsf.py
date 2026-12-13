@@ -1,0 +1,310 @@
+"""
+The STScI library PSF route, ``psf_backend="stdpsf"`` (PyAutoReduce#117).
+
+Synthetic and offline: a Gaussian STDPSF-format grid on a synthetic
+full-frame WFC3/IR exposure. AstroDrizzle is replaced by an identity drizzle
+(equal scale, pixfrac 1, aligned grid: the output pixels are the input
+pixels), so the test checks everything around the drizzle: library lookup,
+per-chip grid evaluation, pixel-centred placement, the cuts and the record.
+"""
+
+import json
+
+import numpy as np
+import pytest
+
+from autoreduce import instruments
+from autoreduce.psf import stdpsf
+from autoreduce.target import TargetSpec
+
+SCALE = 0.128
+SHAPE = (1014, 1014)
+CRVAL = (150.0, 2.0)
+
+
+def _gaussian_epsf(sigma_native: float) -> np.ndarray:
+    """A 101 x 101, 4x-oversampled ePSF whose native-pixel samples are a unit Gaussian."""
+    r = (np.arange(101) - 50) / 4.0
+    yy, xx = np.meshgrid(r, r, indexing="ij")
+    g = np.exp(-(xx ** 2 + yy ** 2) / (2 * sigma_native ** 2)) / (2 * np.pi * sigma_native ** 2)
+    return g
+
+
+def _library_header(nx=3, ny=3, xs=(0, 507, 1014), ys=(0, 507, 1014)):
+    from astropy.io import fits
+
+    h = fits.Header()
+    h["NXPSFS"], h["NYPSFS"] = nx, ny
+    for i, x in enumerate(xs, 1):
+        h[f"IPSFX{i:02d}"] = x
+    for i, y in enumerate(ys, 1):
+        h[f"JPSFY{i:02d}"] = y
+    return h
+
+
+def _write_ir_library(directory, sigma=1.0):
+    from astropy.io import fits
+
+    cube = np.repeat(_gaussian_epsf(sigma)[None], 9, axis=0).astype(np.float32)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "STDPSF_WFC3IR_F160W.fits"
+    fits.PrimaryHDU(cube, header=_library_header()).writeto(path)
+    return path
+
+
+def _wcs_header():
+    from astropy.io import fits
+
+    h = fits.Header()
+    h["NAXIS"] = 2
+    h["NAXIS1"], h["NAXIS2"] = SHAPE[1], SHAPE[0]
+    h["CTYPE1"], h["CTYPE2"] = "RA---TAN", "DEC--TAN"
+    h["CRPIX1"], h["CRPIX2"] = 507.0, 507.0
+    h["CRVAL1"], h["CRVAL2"] = CRVAL
+    h["CD1_1"], h["CD1_2"], h["CD2_1"], h["CD2_2"] = -SCALE / 3600, 0.0, 0.0, SCALE / 3600
+    return h
+
+
+def _write_exposure(path):
+    from astropy.io import fits
+
+    primary = fits.PrimaryHDU()
+    primary.header["ROOTNAME"] = "ia1l00aaq"
+    primary.header["EXPSTART"] = 55174.0
+    sci_h = _wcs_header()
+    sci_h["BUNIT"] = "ELECTRONS/S"
+    hdus = [primary,
+            fits.ImageHDU(np.zeros(SHAPE, np.float32), header=sci_h, name="SCI", ver=1),
+            fits.ImageHDU(np.ones(SHAPE, np.float32), name="ERR", ver=1),
+            fits.ImageHDU(np.full(SHAPE, 4096, np.int16), name="DQ", ver=1)]
+    fits.HDUList(hdus).writeto(path)
+    return path
+
+
+def _identity_drizzle(input, output, **kwargs):
+    """Equal scale, pixfrac 1 on the exposure's own grid: the drizzle is the sum of the inputs."""
+    from astropy.io import fits
+
+    total, header = None, None
+    for p in input:
+        with fits.open(p) as hdul:
+            data = np.asarray(hdul["SCI", 1].data, dtype=float)
+            header = hdul["SCI", 1].header.copy()
+        total = data if total is None else total + data
+    fits.PrimaryHDU(total.astype(np.float32), header=header).writeto(f"{output}_drz_sci.fits")
+
+
+@pytest.fixture
+def ir_setup(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOREDUCE_OFFLINE", "1")
+    monkeypatch.delenv(stdpsf.ENV_DIR, raising=False)
+    _write_ir_library(tmp_path / "cache" / stdpsf.DEFAULT_SUBDIR)
+    exposure = _write_exposure(tmp_path / "ia1l00aaq_flt.fits")
+    from astropy.wcs import WCS
+
+    ra, dec = (float(v) for v in WCS(_wcs_header()).pixel_to_world_values(600.3, 400.7))
+    spec = TargetSpec(name="synth", ra=ra, dec=dec, instrument="wfc3_ir", filter_name="F160W",
+                      final_scale=SCALE, final_pixfrac=1.0, psf_backend="stdpsf")
+    return spec, exposure, tmp_path
+
+
+def _build(spec, exposure, tmp_path):
+    return stdpsf.build_stdpsf(
+        [exposure], spec, instruments.get("wfc3_ir"), _wcs_header(), tmp_path / "work",
+        cache_root=tmp_path / "cache", drizzle_fn=_identity_drizzle)
+
+
+class TestDrizzledGrid:
+    def test_gaussian_grid_returns_its_own_psf(self, ir_setup):
+        spec, exposure, tmp_path = ir_setup
+        psf, psf_full, record, native = _build(spec, exposure, tmp_path)
+
+        assert psf.shape == (21, 21) and psf_full.shape == (61, 61)
+        assert psf.sum() == pytest.approx(1.0) and psf_full.sum() == pytest.approx(1.0)
+        # Placed on the mosaic pixel centre nearest the target: centred, no recentring.
+        assert record["psf_pixel"] == [600, 401]
+        assert np.abs(record["centroid_offset_px_yx"]).max() < 0.01
+        assert np.unravel_index(np.argmax(psf), psf.shape) == (10, 10)
+        # The cut is the grid's own (Gaussian) PSF.
+        r = np.arange(61) - 30
+        yy, xx = np.meshgrid(r, r, indexing="ij")
+        expected = np.exp(-(xx ** 2 + yy ** 2) / 2.0)
+        expected /= expected.sum()
+        assert np.abs(psf_full - expected).max() < 1e-4
+        assert record["fwhm_pix"] == pytest.approx(2.3548, rel=0.08)
+
+    def test_record_fields(self, ir_setup):
+        spec, exposure, tmp_path = ir_setup
+        _psf, _full, record, native = _build(spec, exposure, tmp_path)
+
+        assert record["method"] == record["backend"] == "stdpsf"
+        lib = record["library"]
+        assert lib["file"] == "STDPSF_WFC3IR_F160W.fits"
+        assert lib["kind"] == "STDPSF" and lib["epoch"] is None
+        assert len(lib["sha256"]) == 64 and lib["source"] == "local"
+        assert lib["grid"] == [3, 3]
+        assert record["frames"][0]["file"] == "ia1l00aaq_flt.fits"
+        assert record["frames"][0]["rendered_sum"] == pytest.approx(1.0, rel=1e-3)
+        for k in ("final_scale", "final_pixfrac", "final_kernel"):
+            assert k in record["dials"]
+        assert record["drizzle_kwargs"]["driz_cr"] is False
+        assert record["same_grid_as_science"] is True
+        assert "focus_per_exposure" not in record  # WFC3/IR: no focus fit
+        json.dumps(record)  # reduction.json-serialisable
+        # The native per-chip model for the exposure-side star tests.
+        assert set(native["models"]) == {"ia1l00aaq_1"}
+        assert set(native["fwhm_models"]) == {"ia1l00aaq_1"}
+
+    def test_cosmic_ray_bit_cleared_in_the_copies_only(self, ir_setup):
+        from astropy.io import fits
+
+        spec, exposure, tmp_path = ir_setup
+        _build(spec, exposure, tmp_path)
+        assert (fits.getdata(exposure, ("DQ", 1)) == 4096).all()  # the input is never written
+        copy = tmp_path / "work" / "frames" / exposure.name
+        assert (fits.getdata(copy, ("DQ", 1)) == 0).all()
+
+    def test_grid_mismatch_is_an_error(self, ir_setup):
+        spec, exposure, tmp_path = ir_setup
+        other = _wcs_header()
+        other["CRPIX1"] = 500.0
+        with pytest.raises(RuntimeError, match="different output grid"):
+            stdpsf.build_stdpsf([exposure], spec, instruments.get("wfc3_ir"), other, tmp_path / "work",
+                                cache_root=tmp_path / "cache", drizzle_fn=_identity_drizzle)
+
+
+class TestFocusBlend:
+    N_LEVELS = 13
+
+    def _library(self):
+        sigmas = 0.8 + 0.06 * np.arange(self.N_LEVELS)
+        data = np.stack([np.repeat(_gaussian_epsf(s)[None], 9, axis=0) for s in sigmas])
+        return {"data": data, "xgrid": np.array([0, 507, 1014]), "ygrid": np.array([0, 507, 1014]),
+                "nx_grid": 3, "ny_grid": 3, "n_focus": self.N_LEVELS}
+
+    def test_recovers_the_injected_level(self):
+        lib = self._library()
+        level_models = {i: {1: stdpsf.chip_model(lib["data"][i], lib, 1, 1)} for i in range(self.N_LEVELS)}
+        truth = stdpsf.chip_model(stdpsf.blend_cube(lib, 5, 6, 0.4), lib, 1, 1)
+        rng = np.random.default_rng(3)
+        stamps, h = [], stdpsf.FOCUS_STAMP_HALF
+        for _ in range(8):
+            x, y = rng.uniform(100, 900, 2)
+            cx, cy = int(round(x)), int(round(y))
+            yy, xx = np.mgrid[cy - h: cy + h + 1, cx - h: cx + h + 1].astype(float)
+            model = 3.0e4 * truth.evaluate(xx, yy, 1.0, x, y) + 20.0
+            err = np.sqrt(model + 25.0)
+            sci = model + err * rng.standard_normal(model.shape)
+            stamps.append({"ext": 1, "x": x, "y": y, "cx": cx, "cy": cy, "half": h, "sci": sci, "err": err,
+                           "good": np.ones_like(sci, dtype=bool)})
+        r = stdpsf.fit_focus(stamps, lambda i: level_models[i], self.N_LEVELS)
+        assert r["fitted"] and r["n_stars"] == 8
+        assert r["focus_level"] == pytest.approx(5.4, abs=0.15)
+
+    def test_no_stars_is_not_fitted(self):
+        assert stdpsf.fit_focus([], lambda i: {}, self.N_LEVELS) == {"n_stars": 0, "fitted": False}
+
+    def test_blend_from_level(self):
+        assert stdpsf.blend_from_level(5.4, 13) == {"a": 5, "b": 6, "w": 0.4}
+        assert stdpsf.blend_from_level(12.0, 13) == {"a": 12, "b": 12, "w": 0.0}
+
+    def test_two_chip_split_follows_photutils(self):
+        """SCI,1 is the lower half of a two-chip grid; SCI,2 the upper, y - 2048."""
+        data = np.stack([_gaussian_epsf(1.0 + 0.1 * i) for i in range(8)])
+        lib = {"data": data, "xgrid": np.array([0, 4095]), "ygrid": np.array([0, 2047, 2048, 4095])}
+        lower = stdpsf.chip_model(data, lib, 1, 2)
+        upper = stdpsf.chip_model(data, lib, 2, 2)
+        assert np.allclose(lower.grid_xypos[:, 1], [0, 0, 2047, 2047])
+        assert np.allclose(upper.grid_xypos[:, 1], [0, 0, 2047, 2047])
+        assert np.allclose(lower.data[0], data[0]) and np.allclose(upper.data[0], data[4])
+
+
+class TestLibraryFiles:
+    def test_names_and_urls(self):
+        assert stdpsf.library_file_name("wfc3_ir", "f160w", "STDPSF") == "STDPSF_WFC3IR_F160W.fits"
+        name = stdpsf.library_file_name("acs_wfc", "F814W", "STDPBF", stdpsf.epoch_for("acs_wfc", 54042.1))
+        assert name == "STDPBF_ACSWFC_F814W_SM3.fits"
+        assert stdpsf.epoch_for("acs_wfc", 56000.0) == "SM4"
+        assert stdpsf.library_url(name) == (
+            "https://www.stsci.edu/~jayander/HST1PASS/LIB/PSFs/STDPBFs/ACSWFC/STDPBF_ACSWFC_F814W_SM3.fits")
+
+    def test_offline_missing_library_is_a_clear_error(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AUTOREDUCE_OFFLINE", "1")
+        with pytest.raises(stdpsf.StdpsfLibraryError) as err:
+            stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib")
+        msg = str(err.value)
+        assert "STDPSF_WFC3IR_F160W.fits" in msg and "AUTOREDUCE_OFFLINE" in msg
+        assert stdpsf.ENV_DIR in msg and "https://www.stsci.edu/" in msg
+
+    def test_failed_download_is_a_clear_error(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+
+        def broken(url, dest):
+            raise OSError("no network")
+
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="download .* failed"):
+            stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", broken)
+
+    def test_download_once_records_the_checksum(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        calls = []
+
+        def fake(url, dest):
+            calls.append(url)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"library bytes")
+
+        path, rec = stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", fake)
+        assert rec["source"] == calls[0] and len(calls) == 1
+        assert rec["sha256"] == stdpsf.sha256(path)
+        _path, rec2 = stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", fake)
+        assert len(calls) == 1 and rec2["source"] == "local" and rec2["sha256"] == rec["sha256"]
+        path.write_bytes(b"truncated")
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="checksum"):
+            stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", fake)
+
+    def test_env_directory_wins(self, tmp_path, monkeypatch):
+        monkeypatch.setenv(stdpsf.ENV_DIR, str(tmp_path / "mine"))
+        assert stdpsf.library_dir(tmp_path / "cache") == tmp_path / "mine"
+        monkeypatch.delenv(stdpsf.ENV_DIR)
+        assert stdpsf.library_dir(tmp_path / "cache") == tmp_path / "cache" / stdpsf.DEFAULT_SUBDIR
+
+    def test_subarray_is_refused(self, tmp_path):
+        from astropy.io import fits
+
+        path = _write_exposure(tmp_path / "x_flt.fits")
+        with fits.open(path, mode="update") as hdul:
+            hdul["SCI", 1].header["LTV1"] = -100.0
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="full-frame"):
+            stdpsf.check_full_frame([path], 1)
+
+
+class TestWiring:
+    def test_psf_backend_values(self):
+        TargetSpec(name="x", ra=1.0, dec=1.0, psf_backend="stdpsf")
+        with pytest.raises(ValueError, match="psf_backend"):
+            TargetSpec(name="x", ra=1.0, dec=1.0, psf_backend="tinytim")
+
+    def test_default_backend_unchanged(self):
+        assert TargetSpec(name="x", ra=1.0, dec=1.0).psf_backend == "epsf"
+
+    def test_no_library_instrument_stops_before_download(self, tmp_path):
+        from autoreduce.pipeline import reduce_target
+        from autoreduce.psf.fallback import ModelPSFUnavailableError
+
+        spec = TargetSpec(name="x", ra=1.0, dec=1.0, instrument="nircam_sw", filter_name="F200W",
+                          psf_backend="stdpsf")
+        with pytest.raises(ModelPSFUnavailableError, match="hard stop"):
+            reduce_target(spec, cache_root=tmp_path / "c", output_root=tmp_path / "o")
+        assert not (tmp_path / "o").exists()
+
+    def test_report_lists_the_library_and_focus(self):
+        from autoreduce.report.text import _psf_section
+
+        psf = {"method": "stdpsf", "psf_pixel": [10, 12],
+               "library": {"file": "STDPBF_ACSWFC_F814W_SM3.fits", "sha256": "ab" * 32, "source": "local"},
+               "focus": {"n_build_stars": 7},
+               "focus_per_exposure": {"j9op14ohq_flc.fits": {"focus_level": 5.4, "n_stars": 6,
+                                                             "blend": {"a": 5, "b": 6, "w": 0.4}}}}
+        text = "\n".join(_psf_section({"psf": psf}))
+        assert "STDPBF_ACSWFC_F814W_SM3.fits" in text and "j9op14ohq_flc.fits" in text and "5.4" in text

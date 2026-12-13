@@ -1,0 +1,700 @@
+"""
+The STScI library PSF as a mosaic PSF route (``psf_backend="stdpsf"``,
+PyAutoReduce#117, data-reduction phase 6a).
+
+Jay Anderson's HST1PASS library holds empirical ePSF grids (STDPSF: a grid
+of 4x-oversampled ePSFs over each detector, pixel response included) and,
+for ACS/WFC and WFC3/UVIS, focus-diverse grids (STDPBF: the same grid at 13
+focus levels). The route:
+
+1. **Library file.** WFC3/IR and WFC3/UVIS: ``STDPSF_<DET>_<FILTER>.fits``.
+   ACS/WFC: the focus-diverse ``STDPBF_ACSWFC_<FILTER>_<SM3|SM4>.fits`` (the
+   epoch from the exposures' start date against Servicing Mission 4). Files
+   are looked up in the library directory (``AUTOREDUCE_STDPSF_DIR``, else
+   ``<cache root>/stdpsf_lib``) and downloaded once from the HST1PASS
+   library when absent. ``AUTOREDUCE_OFFLINE=1``, or a failed download, with
+   no local copy is a :class:`StdpsfLibraryError` naming the file and how to
+   supply it. There is never a silent fall back to another PSF.
+2. **Per exposure, per chip.** The grid is interpolated (bilinear in detector
+   position, as photutils' ``GriddedPSFModel``) at the target's position on
+   each chip of each exposure.
+3. **ACS focus.** For each exposure the focus level is fitted on the
+   *build half* of the route-A star list (:func:`autoreduce.validation.star_tests.heldout_split`),
+   so the held-out half stays unseen by the PSF. Each star is fitted (flux,
+   x, y, sky) on a 7 x 7 native stamp at every level; the chi-squared summed
+   over the exposure's stars picks the best level, then a linear blend with
+   each neighbouring level (weight in steps of 0.05, positions fixed) refines
+   it. An exposure with no usable star takes the median fitted focus of the
+   others; with no usable star on any exposure the fixed-focus STDPSF of the
+   same epoch is used instead, and the record says so.
+4. **Drizzle.** A unit point source is rendered at the mosaic pixel centre
+   nearest the target on blank copies of the exposures (SCI = the point,
+   ERR = 1, DQ kept with the cosmic-ray bit cleared) and drizzled with the
+   science run's own keywords (pixfrac, scale, kernel, rotation and grid) with
+   the cosmic-ray steps off (:func:`autoreduce.drizzle.combine.star_pass_kwargs_for`).
+   The output grid must equal the science grid. Because the point sits on a
+   pixel centre the cuts need no recentring: ``psf.fits`` and
+   ``psf_full.fits`` are the centred cuts, each normalised to unit sum.
+
+The per-chip evaluated library models are also returned, so the opt-in
+exposure-side star tests score the exposures against the same library PSF.
+
+Ported from the science projects' ``stdpsf_drizzled.py`` (F160W, F814W) and
+``stdpbf_focus.py`` (F814W).
+"""
+
+import hashlib
+import json
+import os
+import shutil
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+LIBRARY_URL = "https://www.stsci.edu/~jayander/HST1PASS/LIB/PSFs"
+ENV_DIR = "AUTOREDUCE_STDPSF_DIR"
+DEFAULT_SUBDIR = "stdpsf_lib"
+MANIFEST_NAME = "stdpsf_manifest.json"
+OVERSAMPLING = 4
+# Servicing Mission 4 (ACS repaired): exposures from 2009-05-24 on use the SM4 grids.
+SM4_MJD = 54975.0
+# Native pixels rendered either side of the point (the STDPSF stamps span +-12.5).
+HALF_BOX = 15
+# The ACS focus fit (stdpbf_focus.py): 7 x 7 stamps, star peak window in electrons.
+FOCUS_STAMP_HALF = 3
+FOCUS_PEAK_RANGE_E = (1500.0, 60000.0)
+FOCUS_MIN_GOOD_PIXELS = 40
+FOCUS_BLEND_STEP = 0.05
+CR_BIT = 4096
+
+# adapter key -> (library detector tag, number of chips, focus-diverse grid used)
+DETECTORS = {
+    "acs_wfc": ("ACSWFC", 2, True),
+    "wfc3_uvis": ("WFC3UV", 2, False),
+    "wfc3_ir": ("WFC3IR", 1, False),
+}
+SUPPORTED_INSTRUMENTS = tuple(DETECTORS)
+
+
+class StdpsfLibraryError(RuntimeError):
+    """The STScI library file cannot be found or fetched; never degraded silently."""
+
+
+# ---------------------------------------------------------------------------
+# Library files
+
+
+def _offline() -> bool:
+    return os.environ.get("AUTOREDUCE_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+
+
+def library_dir(cache_root=None) -> Path:
+    """``AUTOREDUCE_STDPSF_DIR`` if set, else ``<cache_root>/stdpsf_lib``."""
+    env = os.environ.get(ENV_DIR, "").strip()
+    if env:
+        return Path(env).expanduser()
+    if cache_root is None:
+        raise StdpsfLibraryError(
+            f"no STScI library directory: set {ENV_DIR} or give the exposure cache root"
+        )
+    return Path(cache_root) / DEFAULT_SUBDIR
+
+
+def epoch_for(adapter_key: str, mjd: Optional[float]) -> Optional[str]:
+    """ACS/WFC grids come per epoch (SM3 before Servicing Mission 4, SM4 after)."""
+    if adapter_key != "acs_wfc":
+        return None
+    if mjd is None:
+        raise StdpsfLibraryError("ACS/WFC library PSF needs the exposures' EXPSTART to pick SM3 or SM4")
+    return "SM4" if float(mjd) >= SM4_MJD else "SM3"
+
+
+def library_file_name(adapter_key: str, filter_name: str, kind: str, epoch: Optional[str] = None) -> str:
+    """``STDPSF_WFC3IR_F160W.fits``, ``STDPBF_ACSWFC_F814W_SM3.fits``, ..."""
+    if adapter_key not in DETECTORS:
+        raise StdpsfLibraryError(f"no STScI library PSF for instrument {adapter_key!r}")
+    det = DETECTORS[adapter_key][0]
+    name = f"{kind}_{det}_{filter_name.upper()}"
+    if epoch:
+        name += f"_{epoch}"
+    return name + ".fits"
+
+
+def library_url(file_name: str) -> str:
+    kind, det = file_name.split("_")[:2]
+    return f"{LIBRARY_URL}/{kind}s/{det}/{file_name}"
+
+
+def sha256(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _read_manifest(directory: Path) -> Dict:
+    path = directory / MANIFEST_NAME
+    if path.exists():
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+    return {}
+
+
+def _download(url: str, dest: Path, timeout: float = 120.0) -> None:
+    import urllib.request
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    with urllib.request.urlopen(url, timeout=timeout) as response, open(part, "wb") as out:
+        shutil.copyfileobj(response, out)
+    part.replace(dest)
+
+
+def obtain_library_file(file_name: str, directory: Path, downloader: Callable = None) -> Tuple[Path, Dict]:
+    """
+    The library file's local path and its record (file name, sha256, where it
+    came from). Downloads it once into ``directory`` when absent, unless
+    offline. A checksum recorded at download that no longer matches is an
+    error (a truncated or replaced file), never ignored.
+    """
+    directory = Path(directory)
+    path = directory / file_name
+    manifest = _read_manifest(directory)
+    url = library_url(file_name)
+    how = (f"put {file_name} (from {url}) in {directory}, or point {ENV_DIR} at a "
+           "directory that holds it")
+    source = "local"
+    if not path.exists():
+        if _offline():
+            raise StdpsfLibraryError(
+                f"STScI library PSF file {file_name} is not in {directory} and "
+                f"AUTOREDUCE_OFFLINE is set, so it cannot be downloaded: {how}"
+            )
+        try:
+            (downloader or _download)(url, path)
+        except Exception as err:  # noqa: BLE001 - re-raised with the remedy
+            raise StdpsfLibraryError(
+                f"STScI library PSF file {file_name} is not in {directory} and the "
+                f"download from {url} failed ({type(err).__name__}: {err}): {how}"
+            ) from err
+        source = url
+        digest = sha256(path)
+        manifest[file_name] = {"url": url, "sha256": digest}
+        try:
+            (directory / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True))
+        except OSError:
+            pass
+    else:
+        digest = sha256(path)
+        known = (manifest.get(file_name) or {}).get("sha256")
+        if known and known != digest:
+            raise StdpsfLibraryError(
+                f"{path} does not match the checksum recorded when it was downloaded "
+                f"({digest} != {known}); delete it to download it again, or: {how}"
+            )
+    return path, {"file": file_name, "sha256": digest, "directory": str(directory),
+                  "source": source, "url": url}
+
+
+# ---------------------------------------------------------------------------
+# Grids
+
+
+def read_library(path) -> Dict:
+    """
+    The library cube and its grid: ``data`` (n_psf, ny, nx) for an STDPSF or
+    (n_focus, n_psf, ny, nx) for an STDPBF, and 0-based fiducial detector
+    positions ``xgrid``, ``ygrid`` (the photutils STDPSF reader's convention).
+    """
+    import warnings
+
+    from astropy.io import fits
+    from astropy.io.fits.verify import VerifyWarning
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", VerifyWarning)
+        with fits.open(path, ignore_missing_end=True) as hdul:
+            header = hdul[0].header
+            data = np.asarray(hdul[0].data, dtype=np.float64)
+            try:
+                nx_grid, ny_grid = int(header["NXPSFS"]), int(header["NYPSFS"])
+                xgrid = [int(header[f"IPSFX{i:02d}"]) for i in range(1, nx_grid + 1)]
+                ygrid = [int(header[f"JPSFY{i:02d}"]) for i in range(1, ny_grid + 1)]
+            except KeyError as err:
+                raise StdpsfLibraryError(f"{path} is not an STScI STDPSF/STDPBF file ({err})") from err
+    n_psf = data.shape[-3]
+    if n_psf != nx_grid * ny_grid:
+        raise StdpsfLibraryError(f"{path}: {n_psf} PSFs for a {nx_grid} x {ny_grid} grid")
+    return {"data": data, "xgrid": np.asarray(xgrid) - 1, "ygrid": np.asarray(ygrid) - 1,
+            "nx_grid": nx_grid, "ny_grid": ny_grid, "n_focus": data.shape[0] if data.ndim == 4 else None}
+
+
+def chip_model(cube: np.ndarray, library: Dict, extver: int, n_chips: int):
+    """
+    A photutils ``GriddedPSFModel`` for one chip from a (n_psf, ny, nx) cube,
+    in that chip's own 0-based pixel coordinates. Two-chip detectors (ACS/WFC,
+    WFC3/UVIS) follow the photutils split: SCI,1 is the lower half of the
+    library grid, SCI,2 the upper half (y - 2048).
+    """
+    from astropy.nddata import NDData
+    from photutils.psf import GriddedPSFModel
+
+    xgrid, ygrid = library["xgrid"], library["ygrid"]
+    data = np.asarray(cube, dtype=np.float64)
+    if n_chips == 2:
+        if extver not in (1, 2):
+            raise ValueError(f"SCI extver must be 1 or 2 on a two-chip detector: {extver}")
+        ygrid = ygrid.reshape(2, -1)[extver - 1] - (2048 if extver == 2 else 0)
+        data = data.reshape((2, data.shape[0] // 2) + data.shape[1:])[extver - 1]
+    xy = np.array([(x, y) for y in ygrid for x in xgrid], dtype=float)
+    return GriddedPSFModel(NDData(data, meta={"grid_xypos": xy, "oversampling": OVERSAMPLING}))
+
+
+def blend_cube(library: Dict, a: int, b: int, w: float) -> np.ndarray:
+    """``(1 - w)`` x focus level ``a`` + ``w`` x level ``b`` of an STDPBF cube."""
+    data = library["data"]
+    if w == 0 or a == b:
+        return data[a]
+    if w == 1:
+        return data[b]
+    return (1.0 - w) * data[a] + w * data[b]
+
+
+def render_point(model, shape: Tuple[int, int], x: float, y: float, half_box: int = HALF_BOX):
+    """A unit-flux point at 0-based ``(x, y)`` on a blank ``shape`` image; (image, rendered sum)."""
+    img = np.zeros(shape, dtype=np.float64)
+    x0, y0 = int(round(x)), int(round(y))
+    xs = np.arange(max(x0 - half_box, 0), min(x0 + half_box + 1, shape[1]))
+    ys = np.arange(max(y0 - half_box, 0), min(y0 + half_box + 1, shape[0]))
+    if xs.size == 0 or ys.size == 0:
+        return img, 0.0
+    yy, xx = np.meshgrid(ys, xs, indexing="ij")
+    stamp = np.asarray(model.evaluate(xx.astype(float), yy.astype(float), 1.0, float(x), float(y)))
+    img[np.ix_(ys, xs)] = stamp
+    return img, float(stamp.sum())
+
+
+# ---------------------------------------------------------------------------
+# ACS focus fit
+
+
+def exposure_star_stamps(path, radec: np.ndarray, ok_bits: int, half: int = FOCUS_STAMP_HALF,
+                         peak_range=FOCUS_PEAK_RANGE_E) -> List[Dict]:
+    """Usable native stamps of the given stars on every SCI chip of one exposure."""
+    import warnings
+
+    from astropy.io import fits
+    from astropy.wcs import WCS, FITSFixedWarning
+
+    out = []
+    if len(radec) == 0:
+        return out
+    with fits.open(path) as hdul, warnings.catch_warnings():
+        warnings.simplefilter("ignore", FITSFixedWarning)
+        for hdu in [h for h in hdul if h.name == "SCI"]:
+            ext = int(hdu.ver)
+            sci = np.asarray(hdu.data, dtype=float)
+            err = np.asarray(hdul["ERR", ext].data, dtype=float)
+            dq = np.asarray(hdul["DQ", ext].data).astype(np.int64)
+            w = WCS(hdu.header, fobj=hdul)
+            for x, y in w.all_world2pix(np.asarray(radec, dtype=float), 0):
+                if not (np.isfinite(x) and np.isfinite(y)):
+                    continue
+                cx, cy = int(round(x)), int(round(y))
+                if not (half + 2 <= cx < sci.shape[1] - half - 2 and half + 2 <= cy < sci.shape[0] - half - 2):
+                    continue
+                sl = (slice(cy - half, cy + half + 1), slice(cx - half, cx + half + 1))
+                good = ((dq[sl] & ~np.int64(ok_bits)) == 0) & (err[sl] > 0) & np.isfinite(sci[sl])
+                core = good[half - 1: half + 2, half - 1: half + 2]
+                peak = np.nanmax(sci[sl])
+                if not core.all() or good.sum() < FOCUS_MIN_GOOD_PIXELS or not (peak_range[0] < peak < peak_range[1]):
+                    continue
+                out.append({"ext": ext, "x": float(x), "y": float(y), "cx": cx, "cy": cy, "half": half,
+                            "sci": sci[sl].copy(), "err": err[sl].copy(), "good": good})
+    return out
+
+
+def _stamp_grid(s):
+    h = s["half"]
+    yy, xx = np.mgrid[s["cy"] - h: s["cy"] + h + 1, s["cx"] - h: s["cx"] + h + 1]
+    return xx.astype(float), yy.astype(float)
+
+
+def fit_stamp(model, s) -> Tuple[float, np.ndarray]:
+    """Flux, x, y, sky least-squares fit of one stamp; (chi-squared, parameters)."""
+    from scipy.optimize import least_squares
+
+    xx, yy = _stamp_grid(s)
+    g = s["good"]
+    sigma = s["err"]
+
+    def resid(p):
+        flux, x0, y0, sky = p
+        m = model.evaluate(xx, yy, flux, x0, y0) + sky
+        return ((s["sci"] - m) / sigma)[g]
+
+    p0 = [max(float(np.nansum(s["sci"])), 1.0), s["x"], s["y"], 0.0]
+    r = least_squares(resid, p0, bounds=([0, s["x"] - 1, s["y"] - 1, -np.inf],
+                                          [np.inf, s["x"] + 1, s["y"] + 1, np.inf]))
+    return float((r.fun ** 2).sum()), r.x
+
+
+def blend_chi2(img_a: np.ndarray, img_b: np.ndarray, w: float, s) -> float:
+    """chi-squared of ``(1 - w) A + w B`` (unit-flux images, fixed position), flux and sky linear."""
+    g = s["good"]
+    m = ((1 - w) * img_a + w * img_b)[g]
+    d = s["sci"][g]
+    iv = 1.0 / s["err"][g] ** 2
+    A = np.vstack([m, np.ones_like(m)]).T
+    coef, *_ = np.linalg.lstsq(A * np.sqrt(iv)[:, None], d * np.sqrt(iv), rcond=None)
+    return float((((d - A @ coef) ** 2) * iv).sum())
+
+
+def fit_focus(stamps: Sequence[Dict], level_models: Callable[[int], Dict[int, object]], n_levels: int) -> Dict:
+    """
+    The focus of one exposure from its star stamps: chi-squared per level,
+    then a linear blend of the best level with each neighbour (weight steps
+    of 0.05, positions fixed at the best-level fit). ``level_models(i)``
+    returns ``{extver: model}`` for focus level ``i``.
+    """
+    if not stamps:
+        return {"n_stars": 0, "fitted": False}
+    chi = np.zeros(n_levels)
+    pos = {}
+    for lvl in range(n_levels):
+        models = level_models(lvl)
+        for i, s in enumerate(stamps):
+            c, p = fit_stamp(models[s["ext"]], s)
+            chi[lvl] += c
+            pos[(lvl, i)] = p
+    best = int(np.argmin(chi))
+    refine = [(float(chi[best]), best, best, 0.0)]
+    for nb in (best - 1, best + 1):
+        if not 0 <= nb < n_levels:
+            continue
+        ma, mb = level_models(best), level_models(nb)
+        imgs = []
+        for i, s in enumerate(stamps):
+            _f, x0, y0, _sky = pos[(best, i)]
+            xx, yy = _stamp_grid(s)
+            imgs.append((np.asarray(ma[s["ext"]].evaluate(xx, yy, 1.0, x0, y0)),
+                         np.asarray(mb[s["ext"]].evaluate(xx, yy, 1.0, x0, y0))))
+        for w in np.arange(0.0, 1.0 + 1e-9, FOCUS_BLEND_STEP):
+            refine.append((sum(blend_chi2(a, b, w, s) for (a, b), s in zip(imgs, stamps)), best, nb, float(w)))
+    chi_ref, a, b, w = min(refine)
+    if w == 0.0:
+        b = a
+    dof = int(sum(int(s["good"].sum()) for s in stamps) - 4 * len(stamps))
+    return {"n_stars": len(stamps), "fitted": True, "dof": dof,
+            "chi2_by_level": [float(c) for c in chi], "best_level": best,
+            "blend": {"a": int(a), "b": int(b), "w": round(float(w), 4), "chi2": float(chi_ref)},
+            "focus_level": float(a + w * (b - a))}
+
+
+def blend_from_level(level: float, n_levels: int) -> Dict:
+    """A (fractional) focus level as a blend of its two neighbouring levels."""
+    level = float(np.clip(level, 0, n_levels - 1))
+    a = int(np.floor(level))
+    w = round(round((level - a) / FOCUS_BLEND_STEP) * FOCUS_BLEND_STEP, 4)
+    b = min(a + 1, n_levels - 1) if w > 0 else a
+    return {"a": a, "b": b, "w": float(w) if b != a else 0.0}
+
+
+# ---------------------------------------------------------------------------
+# The route
+
+
+def _exposure_mjd(paths) -> Optional[float]:
+    from astropy.io import fits
+
+    mjds = []
+    for p in paths:
+        h = fits.getheader(p)
+        if h.get("EXPSTART") is not None:
+            mjds.append(float(h["EXPSTART"]))
+    return float(np.median(mjds)) if mjds else None
+
+
+def check_full_frame(exposures, n_chips: int) -> None:
+    """
+    The library grids are in full-frame detector pixels, with SCI,1 the lower
+    chip of a two-chip detector. Subarray exposures (non-zero LTV offsets, or a
+    single chip of a two-chip detector) are refused rather than mis-placed.
+    """
+    from astropy.io import fits
+
+    for path in exposures:
+        with fits.open(path) as hdul:
+            scis = [h for h in hdul if h.name == "SCI"]
+            for h in scis:
+                ltv = (float(h.header.get("LTV1", 0.0) or 0.0), float(h.header.get("LTV2", 0.0) or 0.0))
+                chip = h.header.get("CCDCHIP")
+                expected_chip = {1: 2, 2: 1}.get(int(h.ver)) if n_chips == 2 else None
+                if ltv != (0.0, 0.0) or len(scis) != n_chips or (
+                        chip is not None and expected_chip is not None and int(chip) != expected_chip):
+                    raise StdpsfLibraryError(
+                        f"{Path(path).name}: subarray or unexpected chip layout (LTV {ltv}, "
+                        f"{len(scis)} SCI extensions, SCI,{h.ver} CCDCHIP {chip}); the library PSF "
+                        "route supports full-frame exposures only"
+                    )
+
+
+def _check_same_grid(psf_header, sci_header) -> None:
+    same = (
+        (psf_header["NAXIS2"], psf_header["NAXIS1"]) == (sci_header["NAXIS2"], sci_header["NAXIS1"])
+        and np.allclose([psf_header["CRVAL1"], psf_header["CRVAL2"]],
+                        [sci_header["CRVAL1"], sci_header["CRVAL2"]], atol=1e-9)
+        and np.allclose([psf_header["CRPIX1"], psf_header["CRPIX2"]],
+                        [sci_header["CRPIX1"], sci_header["CRPIX2"]], atol=1e-6)
+    )
+    if not same:
+        raise RuntimeError(
+            "the drizzled library PSF landed on a different output grid from the science "
+            "mosaic; its pixel positions would not match the data"
+        )
+
+
+def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callable, radec, work_dir,
+                        drizzle_fn: Callable = None):
+    """
+    Render a unit point at ``radec`` on blank copies of ``exposures`` with
+    ``models_for(file name, extver)`` and drizzle them with the science
+    keywords, CR steps off. Returns ``(mosaic, frame records, kwargs)``.
+    """
+    import warnings
+
+    from astropy.io import fits
+    from astropy.wcs import WCS, FITSFixedWarning
+
+    from ..drizzle import combine as combine_mod
+    from ..drizzle._common import chdir_scratch
+
+    work_dir = Path(work_dir)
+    frames_dir, drz_dir = work_dir / "frames", work_dir / "drizzle"
+    for d in (frames_dir, drz_dir):
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True)
+    records, copies = [], []
+    for src in exposures:
+        dst = frames_dir / Path(src).name
+        shutil.copy2(src, dst)
+        with fits.open(dst, mode="update") as hdul, warnings.catch_warnings():
+            warnings.simplefilter("ignore", FITSFixedWarning)
+            for hdu in [h for h in hdul if h.name == "SCI"]:
+                ext = int(hdu.ver)
+                w = WCS(hdu.header, fobj=hdul)
+                x, y = (float(v) for v in w.all_world2pix(np.asarray([radec], dtype=float), 0)[0])
+                img, total = render_point(models_for(dst.name, ext), hdu.data.shape, x, y)
+                # Electrons (ACS, UVIS) or e-/s (IR): the scale is irrelevant
+                # (the cut is renormalised); it only keeps the values well clear of zero.
+                inject = 1.0e6 if "ELECTRONS" == str(hdu.header.get("BUNIT", "")).upper() else 1.0e3
+                hdu.data = (img * inject).astype(np.float32)
+                hdul["ERR", ext].data = np.ones_like(hdul["ERR", ext].data)
+                dq = hdul["DQ", ext].data
+                hdul["DQ", ext].data = (dq & ~np.int64(CR_BIT)).astype(dq.dtype)
+                if total > 0:
+                    records.append({"file": dst.name, "extver": ext, "x": x, "y": y, "rendered_sum": total})
+        copies.append(dst)
+    if not records:
+        raise RuntimeError("the target falls on no exposure chip; no library PSF can be rendered")
+    kwargs = combine_mod.star_pass_kwargs_for(spec, adapter, len(copies))
+    output_name = f"{spec.name}_stdpsf".lower()
+    if drizzle_fn is None:
+        from drizzlepac import astrodrizzle
+
+        drizzle_fn = astrodrizzle.AstroDrizzle
+    with chdir_scratch(drz_dir) as d:
+        drizzle_fn(input=[str(p) for p in copies], output=output_name, **kwargs)
+        hits = sorted(Path(d).glob(f"{output_name}*_sci.fits"))
+    if len(hits) != 1:
+        raise FileNotFoundError(f"expected one drizzled library PSF mosaic, got {hits}")
+    with fits.open(hits[0]) as hdul:
+        mosaic = np.nan_to_num(np.asarray(hdul[0].data, dtype=float))
+        psf_header = hdul[0].header.copy()
+    _check_same_grid(psf_header, sci_header)
+    return mosaic, records, {k: kwargs[k] for k in sorted(kwargs)}
+
+
+def _cut(mosaic: np.ndarray, cx: int, cy: int, shape: Tuple[int, int]) -> np.ndarray:
+    hy, hx = shape[0] // 2, shape[1] // 2
+    if cy - hy < 0 or cx - hx < 0 or cy + hy + 1 > mosaic.shape[0] or cx + hx + 1 > mosaic.shape[1]:
+        raise RuntimeError(f"a {shape} PSF cut at mosaic pixel ({cx}, {cy}) runs off the mosaic")
+    cut = mosaic[cy - hy: cy + hy + 1, cx - hx: cx + hx + 1].copy()
+    total = cut.sum()
+    if not total > 0:
+        raise RuntimeError("the drizzled library PSF is empty at the target")
+    return cut / total
+
+
+class _AtPosition:
+    """A gridded model evaluated about a fixed detector position (FWHM of the native PSF)."""
+
+    def __init__(self, model, x: float, y: float):
+        self.model, self.x, self.y = model, float(x), float(y)
+
+    def evaluate(self, xx, yy, flux, x_0, y_0):
+        ox, oy = self.x - x_0, self.y - y_0
+        return self.model.evaluate(np.asarray(xx) + ox, np.asarray(yy) + oy, flux, self.x, self.y)
+
+
+def build_stdpsf(
+    exposures: Sequence,
+    spec,
+    adapter,
+    header,
+    work_dir,
+    *,
+    cache_root=None,
+    stars=None,
+    star_header=None,
+    ok_bits: int = 0,
+    drizzle_fn: Callable = None,
+    downloader: Callable = None,
+):
+    """
+    The ``psf_backend="stdpsf"`` mosaic PSF. Returns
+    ``(psf, psf_full, record, native)`` where ``native`` is
+    ``{"models": {chip name: model at the target}, "fwhm_models": {...}}``
+    for the exposure-side star tests.
+    """
+    from astropy.wcs import WCS
+
+    from ..package.frames import unique_exposure_identities
+    from ..validation.star_tests import heldout_split
+    from .epsf import fit_moffat_fwhm
+
+    key = adapter.key
+    if key not in DETECTORS:
+        raise StdpsfLibraryError(f"no STScI library PSF for instrument {key!r}")
+    det, n_chips, focus = DETECTORS[key]
+    exposures = [Path(p) for p in exposures]
+    check_full_frame(exposures, n_chips)
+    directory = library_dir(cache_root)
+    epoch = epoch_for(key, _exposure_mjd(exposures))
+    lib_kind = "STDPBF" if focus else "STDPSF"
+    lib_path, lib_record = obtain_library_file(
+        library_file_name(key, spec.filter_name, lib_kind, epoch), directory, downloader)
+    library = read_library(lib_path)
+    record: Dict = {"method": "stdpsf", "backend": "stdpsf", "library": {**lib_record, "kind": lib_kind,
+                    "epoch": epoch, "grid": [library["nx_grid"], library["ny_grid"]],
+                    "n_focus_levels": library["n_focus"], "oversampling": OVERSAMPLING}}
+
+    # Per-exposure library cube: a fixed grid, or the fitted focus blend.
+    cube_for: Dict[str, np.ndarray] = {}
+    per_exposure: Dict[str, Dict] = {}
+    if focus:
+        n_levels = library["n_focus"]
+        level_cache: Dict[int, Dict[int, object]] = {}
+
+        def level_models(i):
+            if i not in level_cache:
+                level_cache[i] = {e: chip_model(library["data"][i], library, e, n_chips) for e in range(1, n_chips + 1)}
+            return level_cache[i]
+
+        radec_build = np.zeros((0, 2))
+        n_build = 0
+        if stars is not None and len(stars) > 0:
+            xs = np.asarray(stars["xcentroid"], dtype=float)
+            ys = np.asarray(stars["ycentroid"], dtype=float)
+            idx_a, _idx_b = heldout_split(xs)
+            n_build = len(idx_a)
+            wcs = WCS(star_header if star_header is not None else header)
+            radec_build = np.asarray(wcs.pixel_to_world_values(xs[idx_a], ys[idx_a]), dtype=float).T
+        for path in exposures:
+            stamps = exposure_star_stamps(path, radec_build, ok_bits)
+            per_exposure[path.name] = fit_focus(stamps, level_models, n_levels)
+        fitted = [r["focus_level"] for r in per_exposure.values() if r.get("fitted")]
+        record["focus"] = {
+            "stars": "the build half of the route-A star list (star_tests.heldout_split); the held-out half is not used",
+            "n_build_stars": int(n_build), "ok_bits": int(ok_bits),
+            "stamp": f"{2 * FOCUS_STAMP_HALF + 1} x {2 * FOCUS_STAMP_HALF + 1} native pixels",
+            "peak_range_e": list(FOCUS_PEAK_RANGE_E),
+        }
+        if fitted:
+            median_level = float(np.median(fitted))
+            for name, r in per_exposure.items():
+                if r.get("fitted"):
+                    b = r["blend"]
+                else:
+                    b = blend_from_level(median_level, n_levels)
+                    r.update(assigned="median fitted focus of the other exposures", blend=b,
+                             focus_level=median_level)
+                cube_for[name] = blend_cube(library, b["a"], b["b"], b["w"])
+            record["focus"]["route"] = "fitted per exposure"
+        else:
+            # No usable star anywhere: the fixed-focus grid of the same epoch, said so.
+            fixed_path, fixed_record = obtain_library_file(
+                library_file_name(key, spec.filter_name, "STDPSF", epoch), directory, downloader)
+            fixed = read_library(fixed_path)
+            record["library_fixed_focus"] = {**fixed_record, "kind": "STDPSF", "epoch": epoch}
+            record["focus"]["route"] = ("not fitted: no usable build-half star on any exposure; "
+                                        "the fixed-focus STDPSF grid is used")
+            for path in exposures:
+                cube_for[path.name] = fixed["data"]
+    else:
+        for path in exposures:
+            cube_for[path.name] = library["data"]
+
+    model_cache: Dict[Tuple[str, int], object] = {}
+
+    def models_for(name, ext):
+        if (name, ext) not in model_cache:
+            model_cache[(name, ext)] = chip_model(cube_for[name], library, ext, n_chips)
+        return model_cache[(name, ext)]
+
+    # The mosaic pixel centre nearest the target: no recentring afterwards.
+    sci_wcs = WCS(header)
+    px, py = (float(v) for v in sci_wcs.world_to_pixel_values(spec.ra, spec.dec))
+    cx, cy = int(round(px)), int(round(py))
+    ra_c, dec_c = (float(v) for v in sci_wcs.pixel_to_world_values(cx, cy))
+    mosaic, frames, kwargs = drizzle_library_psf(
+        exposures, spec, adapter, header, models_for, (ra_c, dec_c), Path(work_dir), drizzle_fn=drizzle_fn)
+    psf = _cut(mosaic, cx, cy, spec.psf_shape)
+    psf_full = _cut(mosaic, cx, cy, spec.psf_full_shape)
+    yy, xx = np.indices(psf_full.shape)
+    hy, hx = psf_full.shape[0] // 2, psf_full.shape[1] // 2
+
+    for fr in frames:
+        r = per_exposure.get(fr["file"])
+        if r is not None:
+            fr["focus"] = {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "assigned") if r.get(k) is not None}
+
+    # Native models for every chip, keyed like the star tests' exposure images:
+    # the grid interpolates to each star's own detector position. The native
+    # FWHM is read at the target on the chips that hold it.
+    roots = dict(zip([p.name for p in exposures], unique_exposure_identities(exposures)))
+    native_models, fwhm_models = {}, {}
+    for path in exposures:
+        for ext in range(1, n_chips + 1):
+            native_models[f"{roots[path.name]}_{ext}"] = models_for(path.name, ext)
+    for fr in frames:
+        name = f"{roots[fr['file']]}_{fr['extver']}"
+        fwhm_models[name] = _AtPosition(native_models[name], fr["x"], fr["y"])
+
+    pshape = tuple(int(s) for s in psf.shape)
+    record.update({
+        "psf_pixel": [cx, cy],
+        "psf_radec": [ra_c, dec_c],
+        "target_pixel_float": [px, py],
+        "frames": frames,
+        "focus_per_exposure": {n: {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "dof", "best_level",
+                                                           "chi2_by_level", "assigned") if r.get(k) is not None}
+                               for n, r in per_exposure.items()},
+        "drizzle_kwargs": kwargs,
+        "dials": {"final_scale": kwargs.get("final_scale"), "final_pixfrac": kwargs.get("final_pixfrac"),
+                  "final_kernel": kwargs.get("final_kernel"), "final_rot": kwargs.get("final_rot")},
+        "same_grid_as_science": True,
+        "centroid_offset_px_yx": [float((psf_full * yy).sum() - hy), float((psf_full * xx).sum() - hx)],
+        "frac_psf_in_full": float(_cut(mosaic, cx, cy, spec.psf_full_shape)[
+            hy - pshape[0] // 2: hy + pshape[0] // 2 + 1, hx - pshape[1] // 2: hx + pshape[1] // 2 + 1].sum()),
+        "note": "the STScI ePSF stamps span +-12.5 native pixels; the PSF has no wings beyond that",
+        **fit_moffat_fwhm(psf),
+    })
+    if not focus:
+        record.pop("focus_per_exposure")
+    return psf, psf_full, record, {"models": native_models, "fwhm_models": fwhm_models}

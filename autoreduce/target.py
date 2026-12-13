@@ -101,9 +101,12 @@ class TargetSpec:
     # frame_products (the frame ePSFs are built either way).
     psf_from_frames: bool = False
 
-    # PSF back-end for the mosaic path: "epsf" (default, photutils Tier-1) or
+    # PSF back-end for the mosaic path: "epsf" (default, photutils Tier-1),
     # "starred" (Tier-1b super-sampled ePSF from the same field stars; requires
-    # the optional `pyautoreduce[starred]` extra — GPL/JAX, isolated). Ignored
+    # the optional `pyautoreduce[starred]` extra — GPL/JAX, isolated) or
+    # "stdpsf" (tier 2, HST only: the STScI HST1PASS library PSF evaluated per
+    # exposure — ACS focus fitted on the build-half stars — and drizzled with
+    # the science keywords; autoreduce/psf/stdpsf.py, PyAutoReduce#117). Ignored
     # when psf_from_frames or the Keck tier-A path own the PSF stage.
     psf_backend: str = "epsf"
 
@@ -228,6 +231,11 @@ class TargetSpec:
         if self.cr_method not in ("driz_cr", "deepcr"):
             raise ValueError(
                 f"cr_method must be 'driz_cr' or 'deepcr': {self.cr_method!r}"
+            )
+        if self.psf_backend not in ("epsf", "starred", "stdpsf"):
+            raise ValueError(
+                "psf_backend must be 'epsf', 'starred' or 'stdpsf': "
+                f"{self.psf_backend!r}"
             )
         if self.psf_star_pass not in ("auto", "science", "no_cr"):
             raise ValueError(

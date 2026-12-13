@@ -20,8 +20,14 @@ Which PSF each test uses:
   held-out test, the drizzle side of the aliasing test and the drizzled
   pixels per FWHM still run; the exposure entries record
   ``skipped: "validate_exposures=False"``.
+* **exposure side, library route** — with ``psf_backend="stdpsf"`` the
+  exposures are scored against the STScI library PSF that route evaluated on
+  each chip (focus-fitted on ACS), not a frame ePSF; ``native_psf.route``
+  says which.
 * **held-out** — route A (``psf_backend="epsf"`` on the mosaic) is rebuilt
-  from half the stars and scored on the other half. Other routes are scored
+  from half the stars and scored on the other half. The library route
+  (``"stdpsf"``) only uses the build half (the ACS focus fit), so its shipped
+  kernel is scored on the held-out half as it is. Other routes are scored
   with the shipped kernel and the record says the stars were not held out.
 
 Stars: route A's star list (Gaia DR3 identity or the anchored locus, #97),
@@ -193,11 +199,15 @@ def run_star_tests(
     drizzle_record: Optional[Dict] = None,
     star_selection: Optional[Dict] = None,
     validate_exposures: bool = False,
+    native_psf: Optional[Dict] = None,
 ) -> Dict:
     """
     Run the star tests and return the ``validation`` block (stamps written to
     disk). Mosaic-side tests always; exposure-side tests (frame ePSF builds,
     exposure aliasing fits, native-vs-drizzled) only with ``validate_exposures``.
+    ``native_psf`` (``{"models": {chip name: model}, "fwhm_models": ...}``) is
+    a PSF route's own native PSF per chip (``psf_backend="stdpsf"``); when given,
+    the exposure side scores against it and no frame ePSF is built.
     """
     from astropy.wcs import WCS
 
@@ -228,6 +238,7 @@ def run_star_tests(
     t = time.time()
     route_a = (getattr(spec, "psf_backend", "epsf") == "epsf" and not getattr(spec, "psf_from_frames", False)
                and getattr(adapter, "observatory", None) != "keck")
+    library_route = getattr(spec, "psf_backend", "epsf") == "stdpsf" and not getattr(spec, "psf_from_frames", False)
     try:
         if route_a:
             from ..psf import epsf as epsf_mod
@@ -240,9 +251,12 @@ def run_star_tests(
             def build(idx):
                 return drizzled
         res = st.heldout_chi2(mosaic, xy, build, star_ids=ids)
-        res["summary"]["held_out"] = bool(route_a)
-        res["summary"]["psf"] = ("route A ePSF rebuilt from the build half" if route_a else
-                                 "the shipped kernel (this route is not rebuilt per half: stars not held out)")
+        res["summary"]["held_out"] = bool(route_a or library_route)
+        res["summary"]["psf"] = (
+            "route A ePSF rebuilt from the build half" if route_a else
+            "the shipped STScI library kernel (only the build half fitted the focus: stars held out)"
+            if library_route else
+            "the shipped kernel (this route is not rebuilt per half: stars not held out)")
         results.append(res)
         block["heldout_chi2"] = st.strip_stamps(res)
     except Exception as err:  # noqa: BLE001 - one test failing must not lose the others
@@ -259,7 +273,19 @@ def run_star_tests(
     elif not exposures:
         exp_reason = "no calibrated exposures available"
     native, frame_record = None, []
-    if exp_reason is None:
+    native_route = "frame ePSF model per chip (tier 1, oversampled)"
+    if native_psf is not None:
+        native_route = "STScI library PSF per chip at the target (psf_backend='stdpsf', the route's own native PSF)"
+    if exp_reason is None and native_psf is not None:
+        models = dict(native_psf.get("models") or {})
+        if models:
+            native = st.per_image_psf({name: st.model_psf(m) for name, m in models.items()})
+            frame_record = [{"image": name} for name in sorted(models)]
+            block["pixels_per_fwhm"]["native"] = native_pixels_per_fwhm(
+                native_psf.get("fwhm_models") or models, adapter.native_scale, source="stdpsf")
+        else:
+            exp_reason = "the library PSF route returned no per-chip model"
+    elif exp_reason is None:
         t = time.time()
         try:
             psfs, frame_record, models = frame_models(exposures, radec, spec, adapter)
@@ -271,7 +297,7 @@ def run_star_tests(
         except Exception as err:  # noqa: BLE001
             exp_reason = f"frame ePSF build failed: {type(err).__name__}: {err}"
         block["timing_s"]["frame_epsf"] = round(time.time() - t, 2)
-    block["native_psf"] = {"route": "frame ePSF model per chip (tier 1, oversampled)",
+    block["native_psf"] = {"route": native_route,
                            "frames": frame_record, **({"skipped": exp_reason} if exp_reason else {})}
     if exp_reason and "skipped" in block["pixels_per_fwhm"]["native"]:
         block["pixels_per_fwhm"]["native"] = {"skipped": exp_reason}
@@ -307,8 +333,11 @@ def run_star_tests(
         try:
             res = st.native_vs_drizzled_ratio(images(), mosaic, radec, native, drizzled, star_ids=ids,
                                               native_scale=adapter.native_scale, mosaic_scale=spec.final_scale)
-            res["summary"]["psf"] = ("native: frame ePSF per chip; drizzled: the shipped mosaic kernel "
-                                     "(T7 drizzled the same PSF at each star; this compares routes)")
+            res["summary"]["psf"] = (
+                "native: the STScI library PSF per chip; drizzled: the same library PSF drizzled at the "
+                "target (the shipped kernel)" if native_psf is not None else
+                "native: frame ePSF per chip; drizzled: the shipped mosaic kernel "
+                "(T7 drizzled the same PSF at each star; this compares routes)")
             results.append(res)
             block["native_vs_drizzled"] = st.strip_stamps(res)
         except Exception as err:  # noqa: BLE001

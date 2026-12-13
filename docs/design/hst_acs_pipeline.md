@@ -332,6 +332,14 @@ mosaic. Never pair a native-frame PSF with a drizzled image.
   handles the drizzled-PSF invariant exactly. TinyTim's maintenance status is
   a risk; STScI's newer focus-diverse ePSF libraries for ACS are evaluated in
   the spike as a possible replacement.
+  **Shipped instead of TinyTim (PyAutoReduce#117):** `psf_backend="stdpsf"`
+  (`autoreduce/psf/stdpsf.py`) evaluates the STScI HST1PASS library PSF
+  (STDPSF; ACS/WFC the focus-diverse STDPBF, focus fitted per exposure on the
+  build half of the route-A stars) at the target on every chip, renders it
+  into blank exposure copies and drizzles them with the science keywords
+  (CR steps off), pixel-centred at the target. Library files are cached once
+  (`AUTOREDUCE_STDPSF_DIR` or `<cache>/stdpsf_lib`); offline without a copy is
+  a hard stop. Opt-in; the default `psf_backend` is unchanged.
 - **Not a reduction tier — target-based PSF reconstruction (modelling-stage).**
   Reconstructing the PSF from the *science point sources themselves* — the
   lensed quasar/AGN images, e.g. [PSFr](https://github.com/sibirrer/psfr)

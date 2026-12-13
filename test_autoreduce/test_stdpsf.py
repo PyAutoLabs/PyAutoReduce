@@ -167,6 +167,7 @@ class TestDrizzledGrid:
         lib = record["library"]
         assert lib["file"] == "STDPSF_WFC3IR_F160W.fits"
         assert lib["kind"] == "STDPSF" and lib["epoch"] is None
+        assert "epoch_per_exposure" not in record
         assert len(lib["sha256"]) == 64 and lib["source"] == "local"
         assert lib["grid"] == [3, 3]
         assert record["frames"][0]["file"] == "ia1l00aaq_flt.fits"
@@ -480,6 +481,84 @@ class TestLibraryFiles:
             stdpsf.check_full_frame([path], 1)
 
 
+class TestAcsEpochs:
+    """Finding 5 (#121): one servicing epoch per reduction, from every exposure's own EXPSTART."""
+
+    @staticmethod
+    def _exposures(tmp_path, expstarts):
+        from astropy.io import fits
+
+        paths = []
+        for i, mjd in enumerate(expstarts):
+            path = _write_exposure(tmp_path / f"j{i:02d}_flc.fits", rootname=f"j{i:02d}")
+            with fits.open(path, mode="update") as hdul:
+                if mjd is None:
+                    del hdul[0].header["EXPSTART"]
+                else:
+                    hdul[0].header["EXPSTART"] = mjd
+            paths.append(path)
+        return paths
+
+    def test_per_exposure_epochs(self, tmp_path):
+        paths = self._exposures(tmp_path, [54000.0, 54100.0])
+        assert stdpsf.check_single_epoch("acs_wfc", paths) == (
+            "SM3", {"j00_flc.fits": "SM3", "j01_flc.fits": "SM3"})
+        # The single-epoch detectors need no date at all.
+        (tmp_path / "ir").mkdir()
+        assert stdpsf.check_single_epoch("wfc3_ir", self._exposures(tmp_path / "ir", [None])) == (None, None)
+
+    def test_mixed_epochs_refused_before_any_download(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        monkeypatch.delenv(stdpsf.ENV_DIR, raising=False)
+        paths = self._exposures(tmp_path, [54000.0, 56000.0, 56100.0])
+        calls = []
+
+        def downloader(url, dest, timeout=120.0):
+            calls.append(url)
+
+        def drizzle(*a, **k):
+            calls.append("drizzle")
+
+        spec = TargetSpec(name="x", ra=CRVAL[0], dec=CRVAL[1], instrument="acs_wfc", filter_name="F814W")
+        with pytest.raises(stdpsf.StdpsfLibraryError) as err:
+            stdpsf.build_stdpsf(paths, spec, instruments.get("acs_wfc"), _wcs_header(), tmp_path / "work",
+                                cache_root=tmp_path / "cache", downloader=downloader, drizzle_fn=drizzle)
+        msg = str(err.value)
+        assert "SM3: j00_flc.fits" in msg and "SM4: j01_flc.fits, j02_flc.fits" in msg
+        assert "split the reduction by epoch" in msg.lower() and 'psf_backend="epsf"' in msg
+        assert calls == []
+        assert not (tmp_path / "cache").exists()
+
+    def test_missing_expstart_refused(self, tmp_path):
+        paths = self._exposures(tmp_path, [56000.0, None])
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="EXPSTART.*j01_flc.fits"):
+            stdpsf.check_single_epoch("acs_wfc", paths)
+
+    def test_pipeline_refuses_before_the_science_drizzle(self, tmp_path, monkeypatch):
+        from autoreduce import pipeline
+
+        paths = self._exposures(tmp_path, [54000.0, 56000.0])
+
+        def acquire(ctx):
+            ctx.exposures = paths
+
+        def combine(ctx):
+            raise AssertionError("the science drizzle ran on a mixed-epoch stack")
+
+        monkeypatch.setattr(pipeline, "_acquire", acquire)
+        monkeypatch.setattr(pipeline, "_align", lambda ctx: None)
+        monkeypatch.setattr(pipeline, "_combine", combine)
+        spec = TargetSpec(name="x", ra=CRVAL[0], dec=CRVAL[1], instrument="acs_wfc", filter_name="F814W")
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="both servicing epochs"):
+            pipeline.reduce_target(spec, cache_root=tmp_path / "c", output_root=tmp_path / "o")
+        # Route A takes the same stack (its own stars, no library grid).
+        monkeypatch.setattr(pipeline, "_combine", lambda ctx: (_ for _ in ()).throw(RuntimeError("combined")))
+        epsf_spec = TargetSpec(name="x", ra=CRVAL[0], dec=CRVAL[1], instrument="acs_wfc",
+                               filter_name="F814W", psf_backend="epsf")
+        with pytest.raises(RuntimeError, match="combined"):
+            pipeline.reduce_target(epsf_spec, cache_root=tmp_path / "c", output_root=tmp_path / "o")
+
+
 class TestWiring:
     def test_psf_backend_values(self):
         TargetSpec(name="x", ra=1.0, dec=1.0, psf_backend="stdpsf")
@@ -661,6 +740,9 @@ class TestAcsFocusPath:
 
         focus = record["focus"]
         assert focus["n_build_stars"] == 2
+        # Finding 5 (#121): the epoch is decided and recorded per exposure.
+        assert record["library"]["epoch"] == "SM4"
+        assert record["epoch_per_exposure"] == {"jabc01xyq_flc.fits": "SM4"}
         policy = focus["dq_policy"]
         assert policy["science_final_bits"] == 336 and not policy["star_fit_ok_bits"] & 256
         assert focus["ok_bits"] == policy["star_fit_ok_bits"]

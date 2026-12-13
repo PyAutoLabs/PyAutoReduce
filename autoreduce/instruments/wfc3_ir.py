@@ -40,9 +40,8 @@ WFC3_IR = register(
         # where the separate (median-building) drizzle still keeps every
         # bit while the final drizzle already drops to 528.
         dq_bits_rows=((1, 65535, 65535), (2, 65535, 528), (4, 528, 528)),
-        # F160W: native FWHM ~0.15" (WFC3 Instrument Handbook, IR PSF FWHM
-        # table); the STScI library PSF drizzled at 0.065" onto three SLACS
-        # lenses measures 0.175-0.182" (PyAutoReduce#97).
+        # Measured: the STScI library PSF drizzled at 0.065" onto three SLACS
+        # lenses gives 0.175-0.182" (PyAutoReduce#97).
         expected_psf_fwhm_arcsec=0.18,
         # calwf3 fits the rate up the ramp; DQ 256 = full-well saturated,
         # 2048 = signal in the zeroth read (WFC3 Data Handbook, IR DQ table).

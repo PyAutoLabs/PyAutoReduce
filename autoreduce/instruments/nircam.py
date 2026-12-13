@@ -46,7 +46,8 @@ NIRCAM_SW = register(
         mast_instrument_name="NIRCAM/IMAGE",
         native_scale=0.031,
         recommended_final_scale=0.03,
-        # F200W FWHM 0.066" (JWST User Documentation, NIRCam PSF table).
+        # Approximate (F200W ~0.066"); not yet checked against the JWST
+        # documentation or measured on data.
         expected_psf_fwhm_arcsec=0.07,
         **_COMMON,
     )
@@ -58,7 +59,8 @@ NIRCAM_LW = register(
         mast_instrument_name="NIRCAM/IMAGE",
         native_scale=0.063,
         recommended_final_scale=0.06,
-        # F444W FWHM 0.145" (JWST User Documentation, NIRCam PSF table).
+        # Approximate (F444W ~0.145"); not yet checked against the JWST
+        # documentation or measured on data.
         expected_psf_fwhm_arcsec=0.15,
         **_COMMON,
     )

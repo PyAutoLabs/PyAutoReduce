@@ -18,7 +18,8 @@ drizzle, not a wrong PSF (its `results_summary.md` has the details).
 
 Links:
 
-- Evidence: [PyAutoReduce#97 comment](https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879)
+- Cortex ledger: [reduce_hst_f160w](https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f160w.md)
+- Further evidence: [PyAutoReduce#97 comment](https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879) (the detailed numbers)
 - Ruling: [PyAutoReduce#106](https://github.com/PyAutoLabs/PyAutoReduce/issues/106)
 
 ## What would move it

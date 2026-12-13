@@ -549,7 +549,9 @@ class TestRelativePaths:
         spec = TargetSpec(name="synth", ra=CRVAL[0], dec=CRVAL[1], instrument="wfc3_ir", filter_name="F160W")
         adapter = instruments.get("wfc3_ir")
         run = combine.combine_star_pass if star_pass else combine.combine
-        run([Path("ia1l00aaq_flt.fits")], spec, adapter, Path("output/work"))
+        out = run([Path("ia1l00aaq_flt.fits")], spec, adapter, Path("output/work"))
+        if not star_pass:
+            assert out[2]["weight_type"] == "IVM"  # finding 17: recorded by the backend
         assert len(seen) == 1 and Path(seen[0]).is_absolute() and Path(seen[0]).samefile(exposure)
 
 

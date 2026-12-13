@@ -380,6 +380,48 @@ def test_package_writes_weight_fits_on_the_data_grid(tmp_path):
     assert np.allclose(weight, 1000.0, rtol=0.1)
 
 
+@pytest.mark.parametrize("drizzle, expected", [
+    ({"weight_type": "IVM", "resample_kwargs": {"pixel_scale": 0.03}}, "IVM"),  # JWST: no drizzle_kwargs
+    ({"weight_type": "INV_BKG_VAR", "nirc2_kwargs": {"kernel": "square"}}, "INV_BKG_VAR"),  # Keck NIRC2
+    ({"drizzle_kwargs": {"final_wht_type": "IVM"}}, "IVM"),  # a record from before weight_type
+])
+def test_weight_fits_names_every_backends_weight_type(tmp_path, drizzle, expected):
+    """Finding 17: WHTTYPE comes from the backend-independent drizzle.weight_type."""
+    from autoreduce import instruments
+    from autoreduce import pipeline as pipeline_mod
+
+    big = (101, 101)
+    rng = np.random.default_rng(2)
+    w = WCS(naxis=2)
+    w.wcs.crpix = [51.0, 51.0]
+    w.wcs.crval = [RA, DEC]
+    w.wcs.cdelt = [-0.065 / 3600, 0.065 / 3600]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    header = w.to_header()
+    header["BUNIT"] = "ELECTRONS/S"
+    sci = rng.normal(0, 1, big)
+    spec = TargetSpec(name="lens", ra=RA, dec=DEC, instrument="wfc3_ir", filter_name="F160W",
+                      final_scale=0.065, cutout_shape=SHAPE)
+    out = tmp_path / "lens"
+    out.mkdir()
+    ctx = pipeline_mod._StageContext(spec=spec, adapter=instruments.get("wfc3_ir"), cache=None,
+                                     out_dir=out, work_dir=out / "work")
+    ctx.record["drizzle"] = dict(drizzle)
+    pipeline_mod._package(ctx, sci, header, np.full(big, 1000.0), np.full(big, 0.01),
+                          _gauss((21, 21), 1.5), _gauss((61, 61), 1.5))
+    assert fits.getheader(out / "weight.fits")["WHTTYPE"] == expected
+
+
+def test_combine_provenance_records_the_weight_type():
+    from autoreduce import instruments
+    from autoreduce.drizzle._common import combine_provenance
+
+    spec = TargetSpec(name="x", ra=RA, dec=DEC, instrument="wfc3_ir")
+    args = (spec, instruments.get("wfc3_ir"), [], np.ones((5, 5)), "k", {})
+    assert combine_provenance(*args, weight_type="IVM")["weight_type"] == "IVM"
+    assert combine_provenance(*args)["weight_type"] == "unknown"
+
+
 def test_snr_norm_keeps_sky_and_bright_structure():
     from autoreduce.report.sheet import snr_display, snr_norm
 

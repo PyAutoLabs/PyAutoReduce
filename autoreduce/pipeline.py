@@ -867,9 +867,14 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     weight_header = wht_cut_header.copy()
     # The weight is not in the data's units (inverse variance for IVM).
     weight_header.remove("BUNIT", ignore_missing=True)
+    # The backend's recorded weight type (finding 17); records from before it
+    # existed fall back to the AstroDrizzle keyword.
+    drizzle_rec = ctx.record["drizzle"]
+    weight_type = drizzle_rec.get("weight_type") or (drizzle_rec.get("drizzle_kwargs") or {}).get(
+        "final_wht_type") or "unknown"
     weight_header["WHTTYPE"] = (
-        str((ctx.record["drizzle"].get("drizzle_kwargs") or {}).get("final_wht_type", "unknown")),
-        "drizzle weight type (IVM = inverse variance)",
+        str(weight_type),
+        "combine weight (IVM inverse variance; INV_BKG_VAR inverse background variance)",
     )
     cutout_mod.write_fits(wht_cut, weight_header, out_dir / "weight.fits")
     # ...and the cutout-wide statistic still averages the lens away: a stripe

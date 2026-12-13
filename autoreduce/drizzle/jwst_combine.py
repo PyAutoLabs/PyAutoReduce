@@ -36,6 +36,7 @@ def combine(
     from ._common import chdir_scratch, combine_provenance
 
     product_name = f"{spec.name}_{spec.filter_name}".lower()
+    weight_type = str(adapter.default_drizzle_kwargs.get("weight_type", "ivm"))
     # Absolute before the chdir: the association is read inside the scratch dir.
     inputs = [os.path.abspath(p) for p in exposures]
     with chdir_scratch(output_dir) as output_dir:
@@ -58,9 +59,7 @@ def combine(
                     "pixfrac": spec.final_pixfrac,
                     "kernel": spec.final_kernel,
                     "rotation": 0.0,
-                    "weight_type": adapter.default_drizzle_kwargs.get(
-                        "weight_type", "ivm"
-                    ),
+                    "weight_type": weight_type,
                 },
                 # The _crf products (outlier-flagged, tweakreg-updated cal
                 # frames) are the JWST analogue of driz_cr-flagged _flc files
@@ -105,6 +104,7 @@ def combine(
             "rotation": 0.0,
         },
         head={"backend": "jwst_image3"},
+        weight_type=weight_type.upper(),
         tail={
             "err_path": str(paths["err"]),
             "i2d_path": str(i2d),

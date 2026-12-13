@@ -38,6 +38,7 @@ def combine_provenance(
     kwargs: Dict,
     head: Dict = None,
     tail: Dict = None,
+    weight_type: str = None,
 ) -> Dict:
     """
     The provenance dict every combine backend records, assembled in the
@@ -47,7 +48,10 @@ def combine_provenance(
     here is the Casertano R for the drizzle dials, recorded as a reference;
     whether the noise map applies it is `noise.correlated_noise_factor`
     (TargetSpec.noise_calibration). `head`/`tail` carry backend-specific
-    extras.
+    extras. `weight_type` names the weight map every backend returns (HST
+    AstroDrizzle `final_wht_type`, JWST resample `weight_type`, NIRC2 the
+    per-frame inverse background variance); packaging writes it as
+    `weight.fits` WHTTYPE (PyAutoReduce#119, finding 17).
     """
     spec = spec.resolve_final_scale(adapter)[0]  # None -> adapter's scale
     out = dict(head or {})
@@ -61,6 +65,7 @@ def combine_provenance(
                 spec.final_pixfrac, adapter.scale_ratio(spec.final_scale)
             ),
             "weight_uniformity": check_weight_uniformity(wht),
+            "weight_type": weight_type if weight_type else "unknown",
         }
     )
     out.update(tail or {})

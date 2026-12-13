@@ -240,6 +240,8 @@ def combine(
         kwargs_key="drizzle_kwargs",
         kwargs={k: kwargs[k] for k in sorted(kwargs)},
         tail=tail,
+        # drizzlepac's own default when final_wht_type is not given is EXP.
+        weight_type=str(kwargs.get("final_wht_type") or "EXP").upper(),
     )
     return sci, wht, provenance
 

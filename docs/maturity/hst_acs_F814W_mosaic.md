@@ -15,10 +15,12 @@ Bar 2 verdict: in_research
 The reduce_hst_f814w science project is testing PyAutoReduce on three SLACS lenses (0946, 1430, 0252), from
 pixels to subhalo detection.
 
-- **Stars:** the library has no route yet that fits stars with the STScI library PSF, and the central misfit in
-  1430 is still open.
-- **Lensing:** the 0946 subhalo is recovered on the default reduction with empirical noise. The default PSF and
-  the excess in the lens cores are still open.
+- **Stars:** the STScI library PSF (`psf_backend="stdpsf"`) is now the HST default and beats route A on the
+  held-out stars of all three lenses ([psf_default_hst.md](psf_default_hst.md)). The central misfit in 1430 is
+  still open.
+- **Lensing:** the 0946 subhalo is recovered on the default reduction of the time, with empirical noise, from
+  before the library PSF became the default. Lensing with the library PSF and the excess in the lens cores are
+  still open.
 
 Links:
 

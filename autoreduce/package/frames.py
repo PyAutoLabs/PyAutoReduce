@@ -322,9 +322,10 @@ def _package_one_chip(
 def _frame_psf(hdul, extver, spec, adapter, chip_dir: Path) -> Dict:
     """Native ePSF for one chip; writes psf files when viable.
 
-    Back-end follows ``spec.psf_backend``: "epsf" (default, photutils Tier-1) or
-    "starred" (Tier-1b super-sampled ePSF from the same frame stars; optional
-    GPL/JAX extra). Both share the frame preprocessing and return ``None`` when
+    Back-end follows ``spec.psf_backend``: "starred" (Tier-1b super-sampled ePSF
+    from the same frame stars; optional GPL/JAX extra), otherwise photutils
+    Tier-1 — including when the mosaic uses the library PSF ("stdpsf", the HST
+    default), which is not yet wired into the frame products. Both share the frame preprocessing and return ``None`` when
     the frame is too star-poor for a PSF.
     """
     if spec.psf_backend == "starred":

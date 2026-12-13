@@ -43,6 +43,8 @@ WFC3_IR = register(
         # Measured: the STScI library PSF drizzled at 0.065" onto three SLACS
         # lenses gives 0.175-0.182" (PyAutoReduce#97).
         expected_psf_fwhm_arcsec=0.18,
+        # The STScI library PSF is the HST mosaic PSF default (PyAutoReduce#117).
+        default_psf_backend="stdpsf",
         # calwf3 fits the rate up the ramp; DQ 256 = full-well saturated,
         # 2048 = signal in the zeroth read (WFC3 Data Handbook, IR DQ table).
         up_the_ramp=True,

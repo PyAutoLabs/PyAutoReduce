@@ -101,11 +101,18 @@ class TargetSpec:
     # frame_products (the frame ePSFs are built either way).
     psf_from_frames: bool = False
 
-    # PSF back-end for the mosaic path: "epsf" (default, photutils Tier-1) or
-    # "starred" (Tier-1b super-sampled ePSF from the same field stars; requires
-    # the optional `pyautoreduce[starred]` extra — GPL/JAX, isolated). Ignored
-    # when psf_from_frames or the Keck tier-A path own the PSF stage.
-    psf_backend: str = "epsf"
+    # PSF back-end for the mosaic path: "stdpsf" (the STScI HST1PASS library
+    # PSF evaluated per exposure — ACS focus fitted on the build-half stars —
+    # and drizzled with the science keywords; HST only, autoreduce/psf/stdpsf.py,
+    # PyAutoReduce#117), "epsf" (route A: photutils ePSF from the mosaic's own
+    # stars) or "starred" (Tier-1b super-sampled ePSF from the same field
+    # stars; requires the optional `pyautoreduce[starred]` extra — GPL/JAX,
+    # isolated). None (default) takes the instrument's `default_psf_backend`:
+    # "stdpsf" on HST (ACS/WFC, WFC3/IR, WFC3/UVIS; ruled 2026-12-13,
+    # docs/maturity/psf_default_hst.md), "epsf" elsewhere; reduction.json
+    # records the resolved value and `psf_backend_source`. Ignored when
+    # psf_from_frames or the Keck tier-A path own the PSF stage.
+    psf_backend: Optional[str] = None
 
     # Which drizzle pass feeds mosaic PSF star finding + stamp extraction
     # (issue #62): driz_cr's core rejection can hole PSF-star cores before
@@ -229,6 +236,11 @@ class TargetSpec:
             raise ValueError(
                 f"cr_method must be 'driz_cr' or 'deepcr': {self.cr_method!r}"
             )
+        if self.psf_backend not in (None, "epsf", "starred", "stdpsf"):
+            raise ValueError(
+                "psf_backend must be None, 'epsf', 'starred' or 'stdpsf': "
+                f"{self.psf_backend!r}"
+            )
         if self.psf_star_pass not in ("auto", "science", "no_cr"):
             raise ValueError(
                 "psf_star_pass must be 'auto', 'science' or 'no_cr': "
@@ -306,6 +318,16 @@ class TargetSpec:
         if self.final_scale is not None:
             return self, "user"
         return replace(self, final_scale=adapter.recommended_final_scale), "adapter"
+
+    def resolve_psf_backend(self, adapter) -> Tuple["TargetSpec", str]:
+        """
+        This spec with `psf_backend` made concrete, and where it came from:
+        ``(spec, "user")`` when set explicitly, else a copy carrying
+        ``adapter.default_psf_backend`` and ``"adapter"``.
+        """
+        if self.psf_backend is not None:
+            return self, "user"
+        return replace(self, psf_backend=getattr(adapter, "default_psf_backend", "epsf")), "adapter"
 
     def as_dict(self) -> dict:
         return asdict(self)

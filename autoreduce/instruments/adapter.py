@@ -77,6 +77,11 @@ class InstrumentAdapter:
     # cut keeps anyway; the cost is only a looser guard. None = no absolute
     # anchor (the field's own locus is used and recorded as "unanchored").
     expected_psf_fwhm_arcsec: Optional[float] = None
+    # The mosaic PSF route a TargetSpec with psf_backend=None takes
+    # (TargetSpec.resolve_psf_backend). HST adapters use the STScI library
+    # PSF ("stdpsf", ruled 2026-12-13, PyAutoReduce#117,
+    # docs/maturity/psf_default_hst.md); everything else keeps route A.
+    default_psf_backend: str = "epsf"
     # Up-the-ramp detectors (WFC3/IR, NIRCam) fit the count rate from the
     # unsaturated reads, so a full-well cut on the mosaic count rate rejects
     # usable bright stars (#97). Saturation is judged from the exposures' DQ

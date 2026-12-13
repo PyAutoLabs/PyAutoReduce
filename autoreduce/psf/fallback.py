@@ -1,12 +1,12 @@
 """
-Tier-2 PSF fallback interface (design doc stage 5).
+Tier-2 model PSF (design doc stage 5): the PSF from a model rather than the
+field's own stars, made drizzle-consistent by drizzling it through the same
+exposures and keywords as the science mosaic.
 
-For star-poor fields (the SLACS-snapshot regime) the PSF comes from a model —
-STScI focus-diverse ePSF grids or TinyTim raytraces — evaluated per exposure
-and made drizzle-consistent by resampling through the same footprint as the
-science mosaic. Phase 1 ships the interface and provenance contract; the
-concrete grid/TinyTim back-ends land when the first star-poor target needs
-them (tracked on the roadmap).
+HST (ACS/WFC, WFC3/UVIS, WFC3/IR): the STScI HST1PASS library PSF
+(:mod:`autoreduce.psf.stdpsf`, ``psf_backend="stdpsf"``), focus-fitted per
+exposure on ACS/WFC. Every other instrument has no tier-2 library here and
+stops hard: a reduction never degrades silently to a different PSF.
 """
 
 from typing import Dict, Tuple
@@ -15,17 +15,22 @@ import numpy as np
 
 
 class ModelPSFUnavailableError(NotImplementedError):
-    """No tier-2 back-end is wired up yet; the caller must not degrade silently."""
+    """No tier-2 back-end for this instrument; the caller must not degrade silently."""
 
 
-def model_psf(
-    spec_name: str,
-    filter_name: str,
-    psf_shape: Tuple[int, int],
-    psf_full_shape: Tuple[int, int],
-) -> Tuple[np.ndarray, np.ndarray, Dict]:
-    raise ModelPSFUnavailableError(
-        f"tier-2 model PSF requested for {spec_name} ({filter_name}) but no "
-        f"back-end (focus-diverse ePSF grid / TinyTim) is implemented yet; "
-        f"tier 1 failed or was declined — this is a hard stop, not a warning"
-    )
+def model_psf(exposures, spec, adapter, header, work_dir, **kwargs) -> Tuple[np.ndarray, np.ndarray, Dict, Dict]:
+    """
+    ``(psf, psf_full, record, native)`` from the instrument's tier-2 library
+    (see :func:`autoreduce.psf.stdpsf.build_stdpsf` for ``kwargs`` and
+    ``native``); :class:`ModelPSFUnavailableError` when there is none.
+    """
+    from . import stdpsf
+
+    key = getattr(adapter, "key", None)
+    if key not in stdpsf.SUPPORTED_INSTRUMENTS:
+        raise ModelPSFUnavailableError(
+            f"tier-2 model PSF requested for {spec.name} ({key}, {spec.filter_name}) but no "
+            f"model-PSF library exists for this instrument (STScI library PSFs: "
+            f"{', '.join(stdpsf.SUPPORTED_INSTRUMENTS)}); this is a hard stop, not a warning"
+        )
+    return stdpsf.build_stdpsf(exposures, spec, adapter, header, work_dir, **kwargs)

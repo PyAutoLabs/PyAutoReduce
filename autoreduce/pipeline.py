@@ -67,12 +67,17 @@ class _StageContext:
     psf_stars: object = None
     psf_star_image: object = None
     psf_star_selection: Dict = field(default_factory=dict)
+    # The native per-exposure PSF of a model route (psf_backend="stdpsf"):
+    # {"models": {chip name: model}, ...}; the exposure-side star tests score
+    # against it instead of building frame ePSFs.
+    native_psf: Optional[Dict] = None
 
     def __post_init__(self):
         # Every stage reads a concrete output scale; reduce_target has
         # usually resolved it already (idempotent), this covers direct use.
         if self.adapter.domain == "imaging":
             self.spec = self.spec.resolve_final_scale(self.adapter)[0]
+            self.spec = self.spec.resolve_psf_backend(self.adapter)[0]
 
 
 def _acquire_koa(ctx: _StageContext) -> None:
@@ -698,6 +703,7 @@ def _validate(ctx: _StageContext, sci, header, noise, psf_full) -> None:
             drizzle_record=ctx.record.get("drizzle"),
             star_selection=selection,
             validate_exposures=ctx.spec.validate_exposures,
+            native_psf=ctx.native_psf,
         )
     except Exception as err:  # noqa: BLE001 - validation never fails the reduction
         ctx.record["validation"] = {
@@ -749,6 +755,28 @@ def _psf(ctx: _StageContext, sci, header, noise=None):
     star_sci, star_header, star_pass_prov = _star_pass_image(ctx, sci, header)
     stars, star_selection = _select_psf_stars(ctx, star_sci, star_header)
     ctx.psf_stars, ctx.psf_star_image, ctx.psf_star_selection = stars, star_sci, star_selection
+    if spec.psf_backend == "stdpsf":
+        # Tier 2 (PyAutoReduce#117): the STScI library PSF, drizzled through
+        # the science exposures and keywords. Stars only fit the ACS focus
+        # (build half); a star-poor field is exactly where this route is used,
+        # so the star guard does not stop it.
+        from .psf import fallback as fallback_mod
+        from .validation.star_validation import exposure_ok_bits
+
+        psf, psf_full, psf_diag, native = fallback_mod.model_psf(
+            ctx.exposures,
+            spec,
+            adapter,
+            header,
+            ctx.work_dir / "stdpsf",
+            cache_root=getattr(ctx.cache, "root", None),
+            stars=stars,
+            star_header=star_header,
+            ok_bits=exposure_ok_bits(adapter, ctx.record.get("drizzle"), len(ctx.exposures)),
+        )
+        ctx.native_psf = native
+        ctx.record["psf"] = {**star_pass_prov, **psf_diag, "star_selection": star_selection}
+        return psf, psf_full
     if star_selection.get("guard") == "refused":
         raise epsf_mod.InsufficientStarsError(
             f"{star_selection.get('n_selected', 0)} stars on the stellar locus "
@@ -1041,11 +1069,14 @@ def reduce_target(
 ) -> Dict:
     """Run the full pipeline for one target; returns the provenance record."""
     adapter = instruments.get(spec.instrument)
-    final_scale_source = None
+    final_scale_source = psf_backend_source = None
     if adapter.domain == "imaging":
         # One concrete output scale for every stage: an unset final_scale
         # takes the adapter's recommendation, and reduction.json says which.
         spec, final_scale_source = spec.resolve_final_scale(adapter)
+        # Likewise the mosaic PSF route: unset takes the instrument's default
+        # (the STScI library PSF on HST, route A elsewhere).
+        spec, psf_backend_source = spec.resolve_psf_backend(adapter)
     observatory = getattr(adapter, "observatory", None)
     # Fail before any download — unsupported combinations are loud design
     # boundaries, not silently-skipped options.
@@ -1075,6 +1106,17 @@ def reduce_target(
             "wfc3_ir cosmic rays are already per-frame flagged by calwf3 "
             "ramp fitting)"
         )
+    if spec.psf_backend == "stdpsf" and not spec.psf_from_frames:
+        from .psf import stdpsf as stdpsf_mod
+
+        if adapter.key not in stdpsf_mod.SUPPORTED_INSTRUMENTS:
+            from .psf.fallback import ModelPSFUnavailableError
+
+            raise ModelPSFUnavailableError(
+                f"psf_backend='stdpsf' needs an STScI library PSF; there is none for "
+                f"instrument {spec.instrument!r} (supported: "
+                f"{', '.join(stdpsf_mod.SUPPORTED_INSTRUMENTS)}); this is a hard stop"
+            )
     if spec.psf_star_pass == "no_cr" and (
         backend != "astrodrizzle" or spec.psf_from_frames
     ):
@@ -1141,6 +1183,7 @@ def reduce_target(
             "target": spec.as_dict(),
             "instrument": adapter.key,
             "final_scale_source": final_scale_source,
+            "psf_backend_source": psf_backend_source,
         },
     )
 

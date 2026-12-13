@@ -295,6 +295,8 @@ class TestPipeline:
         saved = json.loads((out / "reduction.json").read_text())
         assert saved["report"]["files"] == ["reduction.md", "reduction.png"]
         assert "is deleted once the reduction finishes" in (out / "reduction.md").read_text()
+        # The HST default PSF route is resolved and its source recorded (#117).
+        assert saved["target"]["psf_backend"] == "stdpsf" and saved["psf_backend_source"] == "adapter"
 
     def test_regenerated_report_reads_weight_fits(self, monkeypatch, tmp_path):
         from autoreduce.report import sheet as sheet_mod

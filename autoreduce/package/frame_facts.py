@@ -177,6 +177,7 @@ def mosaic_frame_record(
     noise_header,
     combine_backend: str,
     units: Optional[str] = None,
+    weight_header=None,
 ) -> Dict:
     """
     The ``reduction.json`` ``sky_frame`` block for one packaged dataset:
@@ -185,11 +186,13 @@ def mosaic_frame_record(
     The PSF products are kernels on the mosaic's pixel grid and carry no WCS.
     """
     facts = frame_facts_from(data_header, units=units)
-    hdus_agree = headers_agree(data_header, noise_header)
+    others = [noise_header] + ([weight_header] if weight_header is not None else [])
+    hdus_agree = headers_agree(data_header, *others)
     pixels_follow_wcs = combine_backend in PIXELS_FOLLOW_WCS_BACKENDS
     record = {
         **facts,
-        "wcs_products": ["data.fits", "noise_map.fits"],
+        "wcs_products": ["data.fits", "noise_map.fits"]
+        + (["weight.fits"] if weight_header is not None else []),
         "hdus_agree": bool(hdus_agree),
         "kernel_products": {
             "products": ["psf.fits", "psf_full.fits"],

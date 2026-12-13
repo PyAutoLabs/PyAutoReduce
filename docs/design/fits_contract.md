@@ -14,7 +14,7 @@ with `aa.Imaging.from_fits(..., orientation="wcs")`.
 
 ## Mosaic products
 
-`data.fits` and `noise_map.fits` of every imaging reduction:
+`data.fits`, `noise_map.fits` and `weight.fits` of every imaging reduction:
 
 - **North up, east left.** RA decreases along the columns (+x is west) and Dec
   increases up the rows on disk (row 0 is the south edge). The celestial matrix
@@ -29,13 +29,22 @@ with `aa.Imaging.from_fits(..., orientation="wcs")`.
   `CDi_j` cards. The two forms describe the same matrix and astropy and
   PyAutoArray read both. "CD1_1 < 0" in this document means the (1,1) element of
   that matrix, in whichever form it is written.
-- **Identical across the HDUs of one dataset.** `data.fits` and
-  `noise_map.fits` are cut from one mosaic grid with one call each to
-  `make_cutout`, so their `CTYPE`, `CRVAL`, `CRPIX`, matrix and `RADESYS` are
-  equal, exactly. PyAutoArray's `check_companion_registered` relies on that.
+- **Identical across the HDUs of one dataset.** `data.fits`,
+  `noise_map.fits` and `weight.fits` are cut from one mosaic grid with one call
+  each to `make_cutout`, so their `CTYPE`, `CRVAL`, `CRPIX`, matrix and
+  `RADESYS` are equal, exactly. PyAutoArray's `check_companion_registered` relies on that.
 - **Units and pixel scale recorded.** `BUNIT` on both (ELECTRONS/S for HST and
   Keck, MJy/sr for JWST); the pixel scale is the matrix, and
   `reduction.json` records it in arcsec per pixel.
+- **Weight map (`weight.fits`, PyAutoReduce#115).** The combine's weight
+  (coverage) map cut on the same grid: the weight image each combine backend
+  returns (for AstroDrizzle, the IVM weight). It is a diagnostic of how many exposures, and how much
+  exposure time, landed on each pixel; the noise map already folds it in, so a
+  model fit never needs it. `WHTTYPE` names the weight type and there is no
+  `BUNIT` (the weight is not in the data's units). `reduction.json` lists it in
+  `package.products` and `sky_frame.wcs_products`, and `sky_frame.hdus_agree`
+  checks its WCS against `data.fits`. Shipped since 2026-12; earlier datasets do
+  not have it.
 - **Target near the centre.** The target RA/Dec lies in the central pixel of an
   odd-shaped cutout (`Cutout2D` around `TargetSpec.ra/dec`).
 
@@ -123,6 +132,12 @@ The Jacobian's convention matches the mosaic matrix above
 one consumer convention covers both. The consumer of frame products is
 `aa.DatasetModel` (joint-inversion phase 1b), not the north-up import: a frame
 product is never loaded with `orientation="wcs"`, which would refuse it anyway.
+
+Frame products ship **no weight map**. A single calibrated exposure is not
+resampled, so there is no drizzle weight: each pixel is either good or masked.
+Its `noise_map.fits` (the calibrated ERR array, masked pixels set very high)
+and the raw `dq.fits` / `cr_mask.fits` already carry the per-pixel weight
+information.
 
 Keck frame products (`package/keck_frames.py`) currently write no header WCS
 at all. Their registration is offset-based, in the manifest. Phase 6c of the

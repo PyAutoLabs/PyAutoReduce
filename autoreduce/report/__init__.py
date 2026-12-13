@@ -33,7 +33,6 @@ def report(
     png: bool = True,
     md: bool = True,
     frames: bool = True,
-    weight=None,
 ) -> Dict[str, str]:
     """
     Write ``reduction.png`` and ``reduction.md`` into the dataset folder
@@ -52,9 +51,6 @@ def report(
         Which of the two files to write.
     frames
         Also write the pair for the frame products, when present.
-    weight
-        Optional drizzle weight map cut to ``data.fits`` (the pipeline
-        passes it); otherwise it is read from ``work/`` when that exists.
 
     Returns
     -------
@@ -80,7 +76,7 @@ def report(
     if png:
         from . import sheet as sheet_mod
 
-        sheet_mod.build_sheet(folder, record or {}, folder / PNG_NAME, weight=weight,
+        sheet_mod.build_sheet(folder, record or {}, folder / PNG_NAME,
                               unrecorded=record is None)
         written["png"] = str(folder / PNG_NAME)
 

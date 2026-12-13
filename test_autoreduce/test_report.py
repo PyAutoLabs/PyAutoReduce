@@ -276,8 +276,8 @@ class TestPipeline:
         def fake_package(ctx, sci, header, wht, noise, psf, psf_full):
             fits.PrimaryHDU(sci, header=header).writeto(ctx.out_dir / "data.fits", overwrite=True)
             fits.PrimaryHDU(noise, header=header).writeto(ctx.out_dir / "noise_map.fits", overwrite=True)
-            ctx.record["package"] = {"products": ["data.fits"], "pixel_scale": SCALE}
-            ctx.report_weight = wht
+            fits.PrimaryHDU(wht, header=header).writeto(ctx.out_dir / "weight.fits", overwrite=True)
+            ctx.record["package"] = {"products": ["data.fits", "weight.fits"], "pixel_scale": SCALE}
 
         monkeypatch.setattr(pipeline_mod, "_package", fake_package)
         monkeypatch.setattr(pipeline_mod, "_evict", lambda *a, **k: None)
@@ -295,6 +295,18 @@ class TestPipeline:
         saved = json.loads((out / "reduction.json").read_text())
         assert saved["report"]["files"] == ["reduction.md", "reduction.png"]
         assert "is deleted once the reduction finishes" in (out / "reduction.md").read_text()
+
+    def test_regenerated_report_reads_weight_fits(self, monkeypatch, tmp_path):
+        from autoreduce.report import sheet as sheet_mod
+
+        out, _ = self._run(monkeypatch, tmp_path)
+        assert not (out / "work").exists()
+        titles = []
+        original = sheet_mod.empty_panel
+        monkeypatch.setattr(sheet_mod, "empty_panel",
+                            lambda ax, title, message: (titles.append(title), original(ax, title, message)))
+        autoreduce.report(out)
+        assert "weight / coverage" not in titles
 
     def test_keep_work(self, monkeypatch, tmp_path):
         out, _ = self._run(monkeypatch, tmp_path, keep_work=True)
@@ -327,3 +339,51 @@ def test_exposure_footprints(tmp_path):
     fps = exposure_footprints([tmp_path / "x_flc.fits"])
     assert fps[0]["file"] == "x_flc.fits" and fps[0]["extver"] == 1
     assert len(fps[0]["corners_radec"]) == 4
+
+
+def test_package_writes_weight_fits_on_the_data_grid(tmp_path):
+    from autoreduce import instruments
+    from autoreduce import pipeline as pipeline_mod
+
+    big = (101, 101)
+    w = WCS(naxis=2)
+    w.wcs.crpix = [(big[1] + 1) / 2, (big[0] + 1) / 2]
+    w.wcs.crval = [RA, DEC]
+    w.wcs.cdelt = [-0.065 / 3600, 0.065 / 3600]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    header = w.to_header()
+    header["BUNIT"] = "ELECTRONS/S"
+    rng = np.random.default_rng(2)
+    sci = rng.normal(0, 0.01, big)
+    wht = 1000.0 + rng.normal(0, 10, big)
+    noise = np.full(big, 0.01)
+    spec = TargetSpec(name="lens", ra=RA, dec=DEC, instrument="wfc3_ir", filter_name="F160W",
+                      final_scale=0.065, cutout_shape=SHAPE)
+    out = tmp_path / "lens"
+    out.mkdir()
+    ctx = pipeline_mod._StageContext(spec=spec, adapter=instruments.get("wfc3_ir"), cache=None,
+                                     out_dir=out, work_dir=out / "work")
+    ctx.record["drizzle"] = {"drizzle_kwargs": {"final_wht_type": "IVM"}}
+    pipeline_mod._package(ctx, sci, header, wht, noise, _gauss((21, 21), 1.5), _gauss((61, 61), 1.5))
+    data_h = fits.getheader(out / "data.fits")
+    weight, weight_h = fits.getdata(out / "weight.fits", header=True)
+    assert weight.shape == fits.getdata(out / "data.fits").shape == SHAPE
+    for key in ("CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2", "CRPIX1", "CRPIX2", "PC1_1", "PC2_2", "CDELT1", "CDELT2"):
+        if key in data_h:
+            assert weight_h[key] == data_h[key], key
+    assert "BUNIT" not in weight_h and weight_h["WHTTYPE"] == "IVM"
+    assert "weight.fits" in ctx.record["package"]["products"]
+    assert ctx.record["sky_frame"]["wcs_products"] == ["data.fits", "noise_map.fits", "weight.fits"]
+    assert ctx.record["sky_frame"]["hdus_agree"] is True
+    assert np.allclose(weight, 1000.0, rtol=0.1)
+
+
+def test_snr_norm_keeps_sky_and_bright_structure():
+    from autoreduce.report.sheet import snr_norm
+
+    snr = np.concatenate([np.random.default_rng(3).normal(0, 1, 10000), np.linspace(10, 400, 200)])
+    norm, ticks = snr_norm(snr)
+    assert norm.vmax > 10 and norm.vmin == -norm.vmax
+    assert 0 in ticks and 10 in ticks and 5 in ticks
+    # Sky noise (|S/N| ~ 1) and the arc (S/N ~ 20) map to distinct colours.
+    assert abs(norm(1.0) - norm(0.0)) > 0.02 and abs(norm(20.0) - norm(100.0)) > 0.05

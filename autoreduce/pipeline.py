@@ -67,9 +67,6 @@ class _StageContext:
     psf_stars: object = None
     psf_star_image: object = None
     psf_star_selection: Dict = field(default_factory=dict)
-    # The drizzle weight map cut to data.fits (the package stage sets it),
-    # drawn by the report's weight panel before work/ is deleted.
-    report_weight: object = None
 
     def __post_init__(self):
         # Every stage reads a concrete output scale; reduce_target has
@@ -837,7 +834,16 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     ctx.record["drizzle"]["weight_uniformity_cutout"] = check_weight_uniformity(
         wht_cut
     )
-    ctx.report_weight = wht_cut
+    # weight.fits: the drizzle weight (coverage) map on the data.fits grid
+    # and WCS, so coverage stays inspectable after work/ is deleted.
+    weight_header = wht_cut_header.copy()
+    # The weight is not in the data's units (inverse variance for IVM).
+    weight_header.remove("BUNIT", ignore_missing=True)
+    weight_header["WHTTYPE"] = (
+        str((ctx.record["drizzle"].get("drizzle_kwargs") or {}).get("final_wht_type", "unknown")),
+        "drizzle weight type (IVM = inverse variance)",
+    )
+    cutout_mod.write_fits(wht_cut, weight_header, out_dir / "weight.fits")
     # ...and the cutout-wide statistic still averages the lens away: a stripe
     # of reduced-but-finite coverage through the deflector core moves neither
     # it nor the bad-pixel policy above (issue #65 leg 2). Recorded, not
@@ -872,7 +878,7 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     fits.PrimaryHDU(psf_full.astype(np.float32), header=psf_header).writeto(
         out_dir / "psf_full.fits", overwrite=True
     )
-    products = ["data.fits", "noise_map.fits", "psf.fits", "psf_full.fits"]
+    products = ["data.fits", "noise_map.fits", "weight.fits", "psf.fits", "psf_full.fits"]
     # Tier-A keck reductions also ship the PSF-star epoch candidates.
     products += sorted(p.name for p in out_dir.glob("psf_candidate_*.fits"))
     ctx.record["package"] = {
@@ -889,6 +895,7 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
         noise_header,
         combine_backend=ctx.adapter.combine_backend,
         units=str(header.get("BUNIT", "unknown")),
+        weight_header=weight_header,
     )
 
 
@@ -994,7 +1001,7 @@ def _report(ctx: _StageContext) -> None:
 
     t0 = time.time()
     try:
-        written = report_fn(ctx.out_dir, weight=ctx.report_weight)
+        written = report_fn(ctx.out_dir)
         ctx.record["report"] = {
             "files": sorted(Path(p).relative_to(ctx.out_dir).as_posix() for p in written.values()),
             "seconds": round(time.time() - t0, 2),

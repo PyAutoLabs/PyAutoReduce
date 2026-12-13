@@ -67,7 +67,8 @@ def _extent(shape, scale: Optional[float]):
     return [-nx / 2 * s, nx / 2 * s, -ny / 2 * s, ny / 2 * s]
 
 
-def _image(fig, ax, img, title, *, scale=None, cmap="gray", vmin=None, vmax=None, label="", norm=None):
+def _image(fig, ax, img, title, *, scale=None, cmap="gray", vmin=None, vmax=None, label="", norm=None,
+           ticks=None):
     finite = img[np.isfinite(img)]
     if vmin is None and norm is None and finite.size:
         vmin, vmax = np.percentile(finite, [1.0, 99.7])
@@ -81,6 +82,9 @@ def _image(fig, ax, img, title, *, scale=None, cmap="gray", vmin=None, vmax=None
         ax.set_xlabel("arcsec", fontsize=8)
     ax.tick_params(labelsize=7)
     cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.02)
+    if ticks is not None:
+        cb.set_ticks(ticks)
+        cb.set_ticklabels([f"{t:g}" for t in ticks])
     cb.ax.tick_params(labelsize=7)
     if label:
         cb.set_label(label, fontsize=7)
@@ -98,6 +102,27 @@ def _asinh_norm(img):
         return None
     width = max(float(np.std(finite[(finite > lo) & (finite < np.percentile(finite, 60))])), 1e-12)
     return AsinhNorm(linear_width=3 * width, vmin=lo, vmax=hi if hi > lo else lo + 1)
+
+
+# Signal-to-noise ticks offered on the colorbar (those inside the range are used).
+_SNR_TICKS = (-30, -10, -5, -3, 0, 3, 5, 10, 30, 100, 300, 1000, 3000)
+
+
+def snr_norm(snr: np.ndarray, linear_width: float = 3.0):
+    """
+    ``(norm, ticks)`` for the signal-to-noise panel: an asinh stretch, linear
+    within about +-3 so sky noise stays visible, logarithmic beyond it so the
+    arc and the lens core stay apart, up to the 99.5th percentile of |S/N|
+    (or its maximum, if smaller), symmetric about 0 so the diverging map is
+    centred there.
+    """
+    from matplotlib.colors import AsinhNorm
+
+    finite = np.abs(snr[np.isfinite(snr)])
+    top = float(min(np.percentile(finite, 99.5), finite.max())) if finite.size else 10.0
+    top = max(top, 2 * linear_width)
+    ticks = [t for t in _SNR_TICKS if abs(t) <= top]
+    return AsinhNorm(linear_width=linear_width, vmin=-top, vmax=top), ticks
 
 
 def _weight_cutout(folder: Path, data_header):
@@ -267,8 +292,15 @@ def _psf_panels(fig, ax_lin, ax_log, folder: Path, record) -> None:
     else:
         _image(fig, ax_lin, psf, "PSF (linear)", cmap="viridis", vmin=0, vmax=float(np.nanmax(psf)) or 1.0)
         if route:
-            ax_lin.plot([], [], " ", label=route)
-            ax_lin.legend(fontsize=6.5, loc="upper left", frameon=False, labelcolor="w", handlelength=0)
+            # The route is a legend entry on a drawn element (the half-maximum
+            # contour), placed under the panel: no text on the image itself.
+            peak = float(np.nanmax(psf))
+            ext = _extent(psf.shape, None)
+            ax_lin.contour(psf, levels=[0.5 * peak], colors="w", linewidths=0.8, origin="lower", extent=ext)
+            from matplotlib.lines import Line2D
+
+            ax_lin.legend(handles=[Line2D([], [], color="0.3", lw=0.8, label=f"half maximum: {route}")],
+                          fontsize=6.5, loc="upper center", bbox_to_anchor=(0.5, -0.04), frameon=False)
     if ax_log is None:
         return
     if full is None:
@@ -329,6 +361,10 @@ def _stars(fig, spec_area, folder: Path, record) -> None:
         empty_panel(ax, title, msg)
         return
     sub = spec_area.subgridspec(3, max(len(stars), 3), wspace=0.05, hspace=0.08)
+    # Which PSF made the model row: a legend under the stamps, never a title.
+    held = (validation.get("heldout_chi2") or {}).get("summary") or {}
+    route = text_mod.psf_summary(record.get("psf") or {}) if record.get("psf") else ""
+    model_label = "model: " + "; ".join(p for p in (held.get("psf"), route) if p) if (held.get("psf") or route) else ""
     for j, star in enumerate(stars):
         key = _star_key(stamps, star)
         data, model, resid = (stamps[f"{key}/{k}"].astype(float) for k in ("data", "model", "resid"))
@@ -345,6 +381,11 @@ def _stars(fig, spec_area, folder: Path, record) -> None:
                 ax.set_title(star, fontsize=8)
             if j == 0:
                 ax.set_ylabel(("data", "model", "residual\n(+-10% of peak)")[i], fontsize=8)
+            if i == 2 and j == 0 and model_label:
+                from matplotlib.patches import Patch
+
+                ax.legend(handles=[Patch(facecolor="0.6", edgecolor="0.3", label=model_label)], fontsize=7,
+                          loc="upper left", bbox_to_anchor=(0.0, -0.04), frameon=False)
 
 
 def _numbers(ax, record) -> None:
@@ -368,17 +409,10 @@ def _numbers(ax, record) -> None:
             lines += [""] + textwrap.wrap("Reduce again with the current PyAutoReduce to get them.", 46)
     ax.text(0.0, 1.0, "\n".join(lines), va="top", ha="left", fontsize=7.2, transform=ax.transAxes,
             family="monospace")
-    psf = record.get("psf") or {}
-    held = ((record.get("validation") or {}).get("heldout_chi2") or {}).get("summary") or {}
-    if psf:
-        label = text_mod.psf_summary(psf)
-        if held.get("psf"):
-            label += f"\nmodel: {held['psf']}"
-        ax.plot([], [], " ", label="\n".join(textwrap.fill(part, 50) for part in label.split("\n")))
-        ax.legend(fontsize=6.5, loc="lower left", frameon=False, handlelength=0)
 
 
-def build_sheet(folder: Path, record: Dict, out_path: Path, *, weight=None, unrecorded: bool = False) -> Path:
+
+def build_sheet(folder: Path, record: Dict, out_path: Path, *, unrecorded: bool = False) -> Path:
     """Draw and save the mosaic sheet; returns ``out_path``."""
     folder = Path(folder)
     fig = _figure((17, 13))
@@ -424,15 +458,17 @@ def build_sheet(folder: Path, record: Dict, out_path: Path, *, weight=None, unre
     def snr_panel(ax):
         if data is None or noise_show is None or data.shape != noise_show.shape:
             return empty_panel(ax, "signal-to-noise", "needs data.fits and noise_map.fits")
-        _image(fig, ax, data / noise_show, "signal-to-noise", scale=scale, cmap="RdBu_r", vmin=-5, vmax=5,
-               label="data / noise (clipped at +-5)")
+        snr = data / noise_show
+        norm, ticks = snr_norm(snr)
+        _image(fig, ax, snr, "signal-to-noise", scale=scale, cmap="RdBu_r", norm=norm, label="data / noise",
+               ticks=ticks)
 
     def weight_panel(ax):
-        wht = weight if weight is not None else _weight_cutout(folder, data_header)
+        wht = _read_fits(folder / "weight.fits")
         if wht is None:
-            keep = target.get("keep_work")
-            why = ("weight map not kept: work/ was deleted\n(keep_work=True keeps it)" if keep is False
-                   else "no drizzle weight map available")
+            wht = _weight_cutout(folder, data_header)
+        if wht is None:
+            why = "no weight.fits (reduced before it was shipped)\nand no drizzle weight map in work/"
             return empty_panel(ax, "weight / coverage", why)
         wht = np.asarray(wht, dtype=float)
         med = np.nanmedian(wht[wht > 0]) if (wht > 0).any() else 1.0

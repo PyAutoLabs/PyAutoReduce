@@ -453,3 +453,48 @@ def test_footprints_wrap_safe_and_rectangular_cutout():
     assert np.ptp(bx) == pytest.approx(281 * SCALE / 60, rel=1e-3)
     assert np.ptp(by) == pytest.approx(151 * SCALE / 60, rel=1e-3)
     plt.close(fig)
+
+
+def test_in_sample_scores_are_not_called_held_out():
+    """Finding 9: the chi-squared labels follow the record's held_out; skip reasons survive."""
+    rec = _record()
+    summ = rec["validation"]["heldout_chi2"]["summary"]
+    summ.update(held_out=False, psf="the shipped kernel (this route is not rebuilt per half: stars not held out)")
+    rec["validation"]["aliasing"] = {"skipped": "no exposure chip yielded a tier-1 frame ePSF"}
+    rec["validation"]["native_vs_drizzled"] = {"skipped": "validate_exposures=False"}
+    headline = text_mod.star_headline(rec["validation"])
+    labels = [k for k, _v in headline["items"]]
+    assert not any(k.startswith("Held-out") for k in labels)
+    assert any(k.startswith("In-sample stars") and "bright half" in k for k in labels)
+    values = dict(headline["items"])
+    assert values["Aliasing test"] == "skipped: no exposure chip yielded a tier-1 frame ePSF"
+    assert values["Drizzled / native residual test"] == "skipped: validate_exposures=False"
+    md = text_mod.build_markdown(rec, __import__("pathlib").Path("."))
+    glance = md.split("## At a glance")[1].split("##")[0]
+    assert "In-sample stars" in glance and "Held-out" not in glance
+    assert "in-sample score, not a held-out one" in md
+    assert "Each test fits the shipped PSF" not in md
+
+
+def test_route_a_rebuilt_kernel_is_distinguished_from_the_delivered_one():
+    rec = _record()  # held_out=True, psf = "route A ePSF rebuilt from the build half"
+    md = text_mod.build_markdown(rec, __import__("pathlib").Path("."))
+    assert "Held-out stars, reduced chi-squared (bright half, median)" in md
+    assert "not the delivered kernel itself" in md
+    assert "Held-out stars: PSF fitted | route A ePSF rebuilt from the build half" in md
+
+
+@pytest.mark.parametrize("mode, applied", [("ivm", 1.0), ("ivm_times_r", 1.0), ("empirical", 1.35)])
+def test_noise_section_shows_the_applied_k(mode, applied):
+    """Finding 10: the applied k and the blank-sky measurement are separate rows."""
+    rec = _record()
+    rec["noise"] = {"recipe": "r", "mode": mode, "background_scale": applied, "casertano_r_reference": 1.36,
+                    "blank_sky": {"background_scale": 1.35, "n_blocks": 100, "sum_size_pix": 5}}
+    text = "\n".join(text_mod._noise_section(rec))
+    assert f"| k applied to the noise map | {text_mod._fmt(applied)} |" in text
+    assert "k measured on blank sky" in text and "1.35" in text
+    if mode == "empirical":
+        assert "k comes from 100 blank-sky blocks" in text and "sums of pixels" in text
+    else:
+        assert "k comes from" not in text and "sums of pixels" not in text
+        assert "diagnostic" in text

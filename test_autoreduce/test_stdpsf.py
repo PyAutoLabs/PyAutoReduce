@@ -172,6 +172,7 @@ class TestDrizzledGrid:
             assert k in record["dials"]
         assert record["drizzle_kwargs"]["driz_cr"] is False
         assert record["same_grid_as_science"] is True
+        assert record["grid_max_offset_px"] < 1e-6
         assert "focus_per_exposure" not in record  # WFC3/IR: no focus fit
         json.dumps(record)  # reduction.json-serialisable
         # The native per-chip model for the exposure-side star tests.
@@ -209,7 +210,7 @@ class TestDrizzledGrid:
                           final_scale=SCALE, final_pixfrac=1.0)
         cx, cy = 600, 400
         radec = tuple(float(v) for v in WCS(_wcs_header()).pixel_to_world_values(cx, cy))
-        mosaic, records, kwargs = stdpsf.drizzle_library_psf(
+        mosaic, records, kwargs, _offset = stdpsf.drizzle_library_psf(
             paths, spec, instruments.get("wfc3_ir"), _wcs_header(), lambda name, ext: models[name], radec,
             tmp_path / "work", drizzle_fn=_identity_drizzle)
         kernel = stdpsf._cut(mosaic, cx, cy, (41, 41))
@@ -244,6 +245,23 @@ class TestDrizzledGrid:
             "output/synth/work/stdpsf", cache_root=tmp_path / "cache", drizzle_fn=drizzle)
         assert psf.sum() == pytest.approx(1.0)
         assert all(Path(p).is_absolute() and Path(p).exists() for p in seen)
+
+    @pytest.mark.parametrize("change", ["rotated", "crval", "scale"])
+    def test_full_transform_mismatch_is_an_error(self, change):
+        """Finding 4: same shape, CRVAL and CRPIX is not enough; rtol is never implicit."""
+        sci = _wcs_header()
+        other = _wcs_header()
+        if change == "rotated":
+            c, s = np.cos(np.radians(20)), np.sin(np.radians(20))
+            other["CD1_1"], other["CD1_2"] = -SCALE / 3600 * c, SCALE / 3600 * s
+            other["CD2_1"], other["CD2_2"] = SCALE / 3600 * s, SCALE / 3600 * c
+        elif change == "crval":
+            other["CRVAL1"] = CRVAL[0] + 1.0e-3  # inside np.allclose's default rtol at RA 150
+        else:
+            other["CD1_1"], other["CD2_2"] = -1.001 * SCALE / 3600, 1.001 * SCALE / 3600
+        with pytest.raises(RuntimeError, match="different output grid"):
+            stdpsf._check_same_grid(other, sci, CRVAL)
+        assert stdpsf._check_same_grid(_wcs_header(), sci, CRVAL) < 1e-6
 
     def test_grid_mismatch_is_an_error(self, ir_setup):
         spec, exposure, tmp_path = ir_setup

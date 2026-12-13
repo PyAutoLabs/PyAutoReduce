@@ -453,19 +453,48 @@ def check_full_frame(exposures, n_chips: int) -> None:
                     )
 
 
-def _check_same_grid(psf_header, sci_header) -> None:
-    same = (
-        (psf_header["NAXIS2"], psf_header["NAXIS1"]) == (sci_header["NAXIS2"], sci_header["NAXIS1"])
-        and np.allclose([psf_header["CRVAL1"], psf_header["CRVAL2"]],
-                        [sci_header["CRVAL1"], sci_header["CRVAL2"]], atol=1e-9)
-        and np.allclose([psf_header["CRPIX1"], psf_header["CRPIX2"]],
-                        [sci_header["CRPIX1"], sci_header["CRPIX2"]], atol=1e-6)
-    )
-    if not same:
+# The largest offset (output pixels) between where the science and the
+# library-PSF mosaic WCS put the same sky position.
+SAME_GRID_TOL_PX = 0.01
+
+
+def _check_same_grid(psf_header, sci_header, radec=None, tol_px: float = SAME_GRID_TOL_PX) -> float:
+    """
+    The library-PSF mosaic must be on the science grid: the same shape, and
+    the same celestial transform (CD/PC matrix, scale, axis direction,
+    projection and reference point), checked by sending the science grid's
+    centre, corners and the target through the science WCS to the sky and
+    back through the PSF mosaic's WCS (PyAutoReduce#119, finding 4). Returns
+    the largest offset in pixels; above ``tol_px`` is an error.
+    """
+    import warnings
+
+    from astropy.wcs import WCS, FITSFixedWarning
+
+    shape_psf = (int(psf_header["NAXIS2"]), int(psf_header["NAXIS1"]))
+    shape_sci = (int(sci_header["NAXIS2"]), int(sci_header["NAXIS1"]))
+    offset = np.inf
+    if shape_psf == shape_sci:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FITSFixedWarning)
+            w_sci, w_psf = WCS(sci_header).celestial, WCS(psf_header).celestial
+        ny, nx = shape_sci
+        px = np.array([(nx - 1) / 2.0, 0.0, nx - 1.0, 0.0, nx - 1.0])
+        py = np.array([(ny - 1) / 2.0, 0.0, 0.0, ny - 1.0, ny - 1.0])
+        if radec is not None:
+            tx, ty = (float(v) for v in w_sci.world_to_pixel_values(float(radec[0]), float(radec[1])))
+            px, py = np.append(px, tx), np.append(py, ty)
+        ra, dec = w_sci.pixel_to_world_values(px, py)
+        qx, qy = w_psf.world_to_pixel_values(ra, dec)
+        d = np.hypot(np.asarray(qx) - px, np.asarray(qy) - py)
+        offset = float(np.max(d)) if np.all(np.isfinite(d)) else np.inf
+    if not offset <= tol_px:
         raise RuntimeError(
             "the drizzled library PSF landed on a different output grid from the science "
-            "mosaic; its pixel positions would not match the data"
+            f"mosaic (shapes {shape_psf} vs {shape_sci}, largest offset {offset:.3g} px > {tol_px} px); "
+            "its pixel positions would not match the data"
         )
+    return offset
 
 
 # The common count rate (e-/s) of the rendered point. Its value is irrelevant
@@ -484,7 +513,8 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     """
     Render a point at ``radec`` on blank copies of ``exposures`` with
     ``models_for(file name, extver)`` and drizzle them with the science
-    keywords, CR and sky steps off. Returns ``(mosaic, frame records, kwargs)``.
+    keywords, CR and sky steps off. Returns ``(mosaic, frame records, kwargs,
+    largest grid offset in pixels)``.
 
     **Exposure weighting (PyAutoReduce#119, second Astra review, finding 1).**
     The kernel must weight each exposure as the science mosaic does, or a
@@ -579,8 +609,8 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     with fits.open(hits[0]) as hdul:
         mosaic = np.nan_to_num(np.asarray(hdul[0].data, dtype=float))
         psf_header = hdul[0].header.copy()
-    _check_same_grid(psf_header, sci_header)
-    return mosaic, records, {k: kwargs[k] for k in sorted(kwargs)}
+    grid_offset = _check_same_grid(psf_header, sci_header, radec)
+    return mosaic, records, {k: kwargs[k] for k in sorted(kwargs)}, grid_offset
 
 
 def _cut(mosaic: np.ndarray, cx: int, cy: int, shape: Tuple[int, int]) -> np.ndarray:
@@ -732,7 +762,7 @@ def build_stdpsf(
     px, py = (float(v) for v in sci_wcs.world_to_pixel_values(spec.ra, spec.dec))
     cx, cy = int(round(px)), int(round(py))
     ra_c, dec_c = (float(v) for v in sci_wcs.pixel_to_world_values(cx, cy))
-    mosaic, frames, kwargs = drizzle_library_psf(
+    mosaic, frames, kwargs, grid_offset = drizzle_library_psf(
         exposures, spec, adapter, header, models_for, (ra_c, dec_c), Path(work_dir), drizzle_fn=drizzle_fn)
     psf = _cut(mosaic, cx, cy, spec.psf_shape)
     psf_full = _cut(mosaic, cx, cy, spec.psf_full_shape)
@@ -771,6 +801,7 @@ def build_stdpsf(
         "dials": {"final_scale": kwargs.get("final_scale"), "final_pixfrac": kwargs.get("final_pixfrac"),
                   "final_kernel": kwargs.get("final_kernel"), "final_rot": kwargs.get("final_rot")},
         "same_grid_as_science": True,
+        "grid_max_offset_px": grid_offset,
         "centroid_offset_px_yx": [float((psf_full * yy).sum() - hy), float((psf_full * xx).sum() - hx)],
         "frac_psf_in_full": float(_cut(mosaic, cx, cy, spec.psf_full_shape)[
             hy - pshape[0] // 2: hy + pshape[0] // 2 + 1, hx - pshape[1] // 2: hx + pshape[1] // 2 + 1].sum()),

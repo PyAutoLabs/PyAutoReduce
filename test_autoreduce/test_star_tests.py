@@ -160,6 +160,30 @@ def test_fit_star_core_rms_of_a_known_residual():
     assert fit["core_rms_frac"] == pytest.approx(0.05 / np.sqrt(n_core), rel=0.25)
 
 
+def test_fit_star_reduced_chi2_is_over_the_fit_region():
+    """#111 Astra finding 12: dof = fit-region pixels - parameters; the core
+    statistic is per pixel and labelled as such."""
+    sigma, half = 1.0, 10
+    rng = np.random.default_rng(4)
+    shape = (2 * half + 1,) * 2
+    truth = gaussian_image(shape, half + 0.2, half - 0.1, sigma, 5e3) + 3.0
+    var = np.full(shape, 4.0) + truth / 10.0
+    data = truth + rng.normal(size=shape) * np.sqrt(var)
+
+    def render(dx, dy):
+        return gaussian_image(shape, half + dx, half + dy, sigma)
+
+    fit = st.fit_star(data, var, render, centre=(half, half), r_fit=st.R_FIT_NATIVE,
+                      r_chi2=2 * st.R_CORE_NATIVE)
+    used = fit["used"]
+    chi = (fit["resid"] ** 2 / var)
+    assert fit["chi2_nu"] == pytest.approx(chi[used].sum() / (used.sum() - 4))
+    yy, xx = np.indices(shape)
+    core = used & (np.hypot(xx - half, yy - half) <= 2 * st.R_CORE_NATIVE)
+    assert fit["core_chi2_per_pixel"] == pytest.approx(chi[core].mean())
+    assert "core_chi2_per_pixel" not in st.fit_star(data, var, render, centre=(half, half))
+
+
 def test_fit_star_rejects_holed_core():
     data = gaussian_image((21, 21), 10, 10, 1.0, 1000.0)
     bad = np.zeros(data.shape, bool)
@@ -220,6 +244,7 @@ def test_aliasing_undersampled_drizzle_core_worse_than_exposures():
     assert s["drizzle"]["core_rms_frac"] > 3 * s["exposures"]["core_rms_frac"]
     assert s["drizzle"]["core_rms_frac"] > 0.01
     assert s["exposures"]["chi2_nu"] < 2.0
+    assert s["exposures"]["core_chi2_per_pixel"] is not None
 
 
 def test_aliasing_well_sampled_drizzle_is_clean():
@@ -365,6 +390,10 @@ def test_validate_stage_writes_block(tmp_path, monkeypatch):
     drz = block["pixels_per_fwhm"]["drizzled_kernel"]
     assert drz["pixels_per_fwhm"] == pytest.approx(2.3548 * np.sqrt(sigma ** 2 + 1 / 12) * 0.05 / 0.05, rel=0.1)
     assert "frame_epsf" not in block["timing_s"]
+    # Star fits never inherit final_bits' acceptance of saturation (#111, finding 11).
+    assert block["star_fit_dq"]["science_final_bits"] == 336
+    assert block["star_fit_dq"]["ok_bits"] == 16 | 64
+    assert block["aliasing"]["summary"]["exposure_ok_bits"] == 16 | 64
     assert (tmp_path / star_validation.STAMPS_FILE).exists()
     assert block["stamps_file"] == star_validation.STAMPS_FILE
     import json
@@ -418,3 +447,180 @@ def test_native_pixels_per_fwhm_from_models():
     assert set(out["per_image"]) == {"a_1", "b_1"}
     # Pixel-integrated: the native FWHM includes the pixel response.
     assert out["pixels_per_fwhm"] == pytest.approx(2.3548 * np.sqrt(sigma ** 2 + 1 / 12), rel=0.12)
+
+
+# ---------------------------------------------------------------------------
+# Exposure identity (PyAutoReduce#111, Astra finding 1)
+
+
+def _write_exposure(path, image, sigma=None, rootname=None, dq=None):
+    from astropy.io import fits
+
+    primary = fits.PrimaryHDU()
+    if sigma is not None:
+        primary.header["TESTSIG"] = sigma
+    if rootname is not None:
+        primary.header["ROOTNAME"] = rootname
+    hdr = image.wcs.to_header()
+    hdus = [primary,
+            fits.ImageHDU(image.sci.astype(np.float32), header=hdr, name="SCI", ver=1),
+            fits.ImageHDU(np.sqrt(image.var).astype(np.float32), header=hdr, name="ERR", ver=1),
+            fits.ImageHDU(np.zeros(image.sci.shape, np.int16) if dq is None else dq.astype(np.int16),
+                          header=hdr, name="DQ", ver=1)]
+    fits.HDUList(hdus).writeto(path)
+    return path
+
+
+JWST_NAMES = ("jw01234001001_01101_00001_nrcb1_cal.fits", "jw01234001001_01101_00002_nrcb1_cal.fits")
+
+
+def test_exposure_identity_jwst_stems_and_hst_rootname():
+    from autoreduce.package.frames import exposure_identity
+
+    assert exposure_identity(JWST_NAMES[0], {}) == "jw01234001001_01101_00001_nrcb1"
+    assert exposure_identity(JWST_NAMES[1], {}) != exposure_identity(JWST_NAMES[0], {})
+    assert exposure_identity("/x/jabc01abq_flc.fits", {"ROOTNAME": "JABC01ABQ "}) == "jabc01abq"
+    assert exposure_identity("/x/jabc01abq_flc.fits", {}) == "jabc01abq"
+
+
+def test_jwst_exposures_in_one_visit_keep_distinct_psfs_and_stamps(tmp_path, monkeypatch):
+    """
+    Two NIRCam exposures of one visit (no ROOTNAME, same ``jw..`` prefix),
+    each with its own PSF: both get their own key, each is fitted with its own
+    model, and both exposures' stamps survive. Before #111 both were keyed
+    ``jw01234001001_1``: one model scored both and the stamps overwrote.
+    """
+    from autoreduce.psf import frame_epsf
+    from autoreduce.validation import star_validation
+
+    sigmas = (0.8, 1.6)
+    paths = []
+    for name, sigma, off in zip(JWST_NAMES, sigmas, ((0.0, 0.0), (0.5, 0.5))):
+        (exp,), mosaic, _ = make_field(sigma, STARS, offsets=(off,), seed=11)
+        paths.append(_write_exposure(tmp_path / name, exp, sigma=sigma))
+
+    def fake_model(hdul, extver, spec, adapter):
+        return GaussModel(hdul[0].header["TESTSIG"]), {"method": "test"}
+
+    monkeypatch.setattr(frame_epsf, "frame_epsf_model", fake_model)
+    radec = radec_of(STARS)
+    psfs, record, models = star_validation.frame_models(paths, radec, None, None)
+    keys = {"jw01234001001_01101_00001_nrcb1_1", "jw01234001001_01101_00002_nrcb1_1"}
+    assert set(psfs) == keys and len(record) == 2
+    assert {k: m.sigma for k, m in models.items()} == dict(zip(sorted(keys), sigmas))
+
+    images = list(st.iter_exposure_images(paths))
+    assert {im.name for im in images} == keys
+    res = st.aliasing_test(images, mosaic, radec, st.per_image_psf(psfs),
+                           st.kernel_psf(gaussian_image((25, 25), 12, 12, 1.0)),
+                           native_scale=0.1, mosaic_scale=0.05, exposure_margin=2)
+    exp_rows = [r for r in res["rows"] if r["kind"] == "exposure"]
+    assert {r["image"] for r in exp_rows} == keys
+    # Each exposure fitted with its own PSF: a swapped model would leave
+    # chi2_nu >> 1 on one of them.
+    assert max(r["chi2_nu"] for r in exp_rows) < 3.0
+    for key in keys:
+        assert sum(k.startswith("aliasing/exposure/") and k.endswith("/" + key) for k in res["stamps"]) == len(STARS)
+
+
+def test_duplicate_exposure_identity_is_rejected(tmp_path):
+    from autoreduce.validation import star_validation
+
+    (exp,), _m, _ = make_field(1.0, STARS, offsets=((0.0, 0.0),))
+    a = _write_exposure(tmp_path / "a_flc.fits", exp, rootname="jabc01abq")
+    b = _write_exposure(tmp_path / "b_flc.fits", exp, rootname="JABC01ABQ")
+    with pytest.raises(ValueError, match="duplicate exposure identity"):
+        list(st.iter_exposure_images([a, b]))
+    with pytest.raises(ValueError, match="duplicate exposure identity"):
+        star_validation.frame_models([a, b], radec_of(STARS), None, None)
+
+
+# ---------------------------------------------------------------------------
+# Star-fitting DQ policy (PyAutoReduce#111, Astra finding 11)
+
+
+@pytest.mark.parametrize("key, record, n, accepted", [
+    ("acs_wfc", {"drizzle_kwargs": {"final_bits": 336}}, 4, 16 | 64),
+    ("acs_wfc", None, 1, 65535 & ~(1 | 2 | 4 | 256 | 2048)),
+    ("wfc3_ir", {"drizzle_kwargs": {"final_bits": 65535}}, 2, 65535 & ~(1 | 2 | 4 | 256 | 2048)),
+])
+def test_star_fit_dq_policy_always_excludes_saturation(key, record, n, accepted):
+    from autoreduce import instruments
+    from autoreduce.validation import star_validation
+
+    adapter = instruments.get(key)
+    science = star_validation.exposure_ok_bits(adapter, record, n)
+    assert science & 256  # the science drizzle accepts saturated pixels here
+    policy = star_validation.star_fit_dq_policy(adapter, record, n)
+    assert policy["science_final_bits"] == science
+    assert policy["ok_bits"] & 256 == 0
+    assert policy["ok_bits"] == accepted
+
+
+def test_star_fit_dq_policy_jwst_excludes_do_not_use_and_saturated():
+    from autoreduce import instruments
+    from autoreduce.validation import star_validation
+
+    policy = star_validation.star_fit_dq_policy(instruments.get("nircam_sw"), None, 2)
+    assert policy["ok_bits"] & 1 == 0 and policy["ok_bits"] & 2 == 0
+    assert policy["ok_bits"] & 4  # JUMP_DET still rides a good pixel
+
+
+def test_saturated_core_pixel_is_masked_in_star_fits(tmp_path):
+    """A DQ-256 star core is masked on the exposure even though final_bits 336 accept 256."""
+    from autoreduce import instruments
+    from autoreduce.validation import star_validation
+
+    sigma = 1.2
+    (exp,), mosaic, offsets = make_field(sigma, STARS, offsets=((0.0, 0.0),))
+    xy = exp.world_to_pixel(*radec_of(STARS).T)
+    dq = np.zeros(exp.sci.shape, int)
+    x0, y0 = int(round(xy[0, 0])), int(round(xy[0, 1]))
+    dq[y0, x0] = 256
+    path = _write_exposure(tmp_path / "jabc01abq_flc.fits", exp, rootname="jabc01abq", dq=dq)
+    policy = star_validation.star_fit_dq_policy(instruments.get("acs_wfc"),
+                                                {"drizzle_kwargs": {"final_bits": 336}}, 4)
+    (image,) = st.iter_exposure_images([path], ok_bits=policy["ok_bits"])
+    assert image.bad[y0, x0]
+    model = st.model_psf(GaussModel(sigma))
+    res = st.native_vs_drizzled_ratio([image], mosaic, radec_of(STARS), model,
+                                      st.kernel_psf(drizzled_kernel(sigma, offsets)),
+                                      star_ids=[f"s{i}" for i in range(len(STARS))])
+    exp_keys = {k.split("/")[2] for k in res["stamps"] if k.startswith("ratio/exposure/")}
+    assert "s0" not in exp_keys and len(exp_keys) == len(STARS) - 1
+
+
+# ---------------------------------------------------------------------------
+# RA wrap (PyAutoReduce#111, Astra finding 13)
+
+
+def test_mean_sky_position_across_the_ra_wrap():
+    m = st.mean_sky_position([(359.99999, 10.0), (0.00001, 10.0)], (0.0, 10.0))
+    assert min(m[0], 360.0 - m[0]) < 1e-9 and m[1] == pytest.approx(10.0, abs=1e-9)
+    m = st.mean_sky_position([(359.99999, -30.0), (0.00003, -30.00002)], (359.99999, -30.0))
+    assert m[0] == pytest.approx(0.00001, abs=1e-9) and m[1] == pytest.approx(-30.00001, abs=1e-9)
+    # Away from the wrap: the plain mean, to tangent-plane precision.
+    m = st.mean_sky_position([(150.0, 2.0), (150.0002, 2.0001)], (150.0, 2.0))
+    assert m == pytest.approx([150.0001, 2.00005], abs=1e-9)
+
+
+def test_aliasing_keeps_a_star_at_ra_zero(monkeypatch):
+    """A star on RA 0 whose exposure fits straddle the wrap keeps its drizzle stamp."""
+    import sys
+
+    monkeypatch.setattr(sys.modules[__name__], "CRVAL", (0.0, 2.0))
+    sigma = 2.0
+    stars = [(32.0, 32.0), (12.3, 14.7), (47.8, 41.9)]
+    exposures, mosaic, offsets = make_field(sigma, stars, seed=2)
+    radec = radec_of(stars)
+    res = st.aliasing_test(exposures, mosaic, radec, st.model_psf(GaussModel(sigma)),
+                           st.kernel_psf(drizzled_kernel(sigma, offsets)), native_scale=0.1,
+                           mosaic_scale=0.05, star_ids=["s0", "s1", "s2"], exposure_margin=2)
+    fitted_ra = []
+    for im in exposures:
+        for r in res["rows"]:
+            if r["kind"] == "exposure" and r["star"] == "s0" and r["image"] == im.name:
+                fitted_ra.append(im.pixel_to_world(r["x"] + r["dx"], r["y"] + r["dy"])[0][0])
+    assert min(fitted_ra) < 1.0 and max(fitted_ra) > 359.0  # the fits straddle RA 0
+    drz = {r["star"] for r in res["rows"] if r["kind"] == "drizzle"}
+    assert drz == {"s0", "s1", "s2"}

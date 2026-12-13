@@ -10,8 +10,10 @@ therefore taken from an external reference whenever one is available:
    footprint, filtered to point sources, is the star-identity prior on every
    imaging adapter. The query result is cached as ``gaia_dr3.ecsv`` next to
    the dataset, so a rerun (or a RAL node with no outbound network) reuses it
-   and never queries again. With no cache and no network the reduction falls
-   back quietly; it never fails because Gaia is unreachable.
+   and never queries again, provided the cached query cone contains the
+   current footprint (:func:`cache_problem`). With no usable cache and no
+   network the reduction falls back quietly; it never fails because Gaia is
+   unreachable, and a hung request is abandoned on a daemon thread.
 2. **An anchored stellar locus** (fallback, the 2026-12-08 18:47 evidence on
    #97): when Gaia is unreachable or the field has too few Gaia stars, the
    point-source size comes from the adapter's expected PSF FWHM in arcsec,
@@ -105,24 +107,89 @@ def _angular_sep_deg(ra0, dec0, ra, dec):
 
 
 def _query_gaia(ra: float, dec: float, radius_deg: float, timeout_s: float):
-    """The DR3 cone query (network). Lazy astroquery import; bounded wait."""
-    from concurrent.futures import ThreadPoolExecutor
+    """
+    The DR3 cone query (network), bounded by ``timeout_s``.
 
-    from astroquery.gaia import Gaia  # noqa: lazy, optional at runtime
+    The whole request, the lazy ``astroquery`` import included, runs on a
+    **daemon** thread that is abandoned on timeout (PyAutoReduce#111, Astra
+    finding 8): a ``ThreadPoolExecutor`` worker is joined at interpreter exit,
+    so a connection that opens but never answers kept a finished batch
+    reduction alive. A daemon thread is not waited for. Exceptions from the
+    request (ImportError included) are re-raised here; a timeout raises
+    ``TimeoutError``.
+    """
+    import threading
 
     adql = (
         f"SELECT {', '.join(GAIA_COLUMNS)} FROM gaiadr3.gaia_source "
         f"WHERE CONTAINS(POINT('ICRS', ra, dec), "
         f"CIRCLE('ICRS', {ra:.8f}, {dec:.8f}, {radius_deg:.8f})) = 1"
     )
-    pool = ThreadPoolExecutor(max_workers=1)
+    box: Dict = {}
+
+    def work():
+        try:
+            from astroquery.gaia import Gaia  # noqa: lazy, optional at runtime
+
+            box["table"] = Gaia.launch_job(adql).get_results()
+        except BaseException as exc:  # noqa: BLE001 - handed to the caller
+            box["error"] = exc
+
+    thread = threading.Thread(target=work, name="autoreduce-gaia-query", daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    if thread.is_alive():
+        raise TimeoutError(
+            f"no Gaia answer within {timeout_s:g} s (request abandoned on a daemon thread)"
+        )
+    if "error" in box:
+        raise box["error"]
+    return box["table"]
+
+
+# Columns a cached catalogue must carry for matching (positions); the
+# point-source filter tolerates the others missing.
+REQUIRED_CACHE_COLUMNS = ("ra", "dec")
+GAIA_RELEASE = "DR3"
+# Slack on cone containment, degrees (~0.4 mas): float round-trip of the cache.
+_CONE_SLACK_DEG = 1.0e-7
+
+
+def cache_problem(table, cone: Tuple[float, float, float]) -> Optional[str]:
+    """
+    Why a cached Gaia table cannot serve the requested ``cone`` (ra, dec,
+    radius_deg), or None when it can (PyAutoReduce#111, Astra finding 7).
+
+    The cache must carry numeric ``ra``/``dec`` columns, the release it was
+    written from (when recorded) must be DR3, and its recorded query cone
+    (``meta["cone_deg"]``) must contain the requested cone: the cache is keyed
+    by dataset name, so a rerun with a larger footprint or another pointing
+    would otherwise accept a catalogue missing part of the field. A cache with
+    no recorded cone cannot prove coverage and is not used.
+    """
+    for name in REQUIRED_CACHE_COLUMNS:
+        if name not in table.colnames:
+            return f"cached Gaia table lacks the {name!r} column"
+        try:
+            np.ma.asarray(table[name], dtype=float)
+        except (TypeError, ValueError):
+            return f"cached Gaia column {name!r} is not numeric"
+    release = table.meta.get("gaia_release")
+    if release is not None and str(release).upper() != GAIA_RELEASE:
+        return f"cached Gaia release {release!r} is not {GAIA_RELEASE}"
+    cached = table.meta.get("cone_deg")
     try:
-        job = pool.submit(lambda: Gaia.launch_job(adql).get_results())
-        return job.result(timeout=timeout_s)
-    finally:
-        # A hung connection must not hold the reduction: the worker thread is
-        # abandoned, not joined.
-        pool.shutdown(wait=False)
+        cra, cdec, cr = (float(v) for v in cached)
+    except (TypeError, ValueError):
+        return "cached Gaia table records no query cone (meta cone_deg): coverage unknown"
+    ra, dec, radius = cone
+    sep = float(_angular_sep_deg(cra, cdec, ra, dec))
+    if sep + radius > cr + _CONE_SLACK_DEG:
+        return (
+            f"cached Gaia cone ({cra:.6f}, {cdec:.6f}, r={cr:.5f} deg) does not contain "
+            f"the footprint cone ({ra:.6f}, {dec:.6f}, r={radius:.5f} deg)"
+        )
+    return None
 
 
 def gaia_stars(
@@ -139,27 +206,31 @@ def gaia_stars(
     Table, all sources; apply :func:`point_sources` for stars) or ``None``
     when Gaia is unavailable. ``info`` records ``source`` ("cache" | "query" |
     None) and, when ``table`` is None, the ``reason`` (no astroquery, offline,
-    network or service error). Never raises for an unreachable Gaia.
+    network or service error, unusable cache). A cache is used only when
+    :func:`cache_problem` finds none; otherwise it is re-queried (online,
+    ``info["cache_rejected"]`` says why) or the reason is returned (offline).
+    Never raises for an unreachable Gaia.
     """
     from astropy.table import Table
 
+    cone = footprint_cone(wcs, shape, valid)
     cache_path = Path(cache_dir) / CACHE_NAME if cache_dir is not None else None
-    corrupt = None
+    rejected = None
     if cache_path is not None and cache_path.exists():
         try:
-            return Table.read(cache_path, format="ascii.ecsv"), {
-                "source": "cache",
-                "cache_path": str(cache_path),
-            }
+            cached = Table.read(cache_path, format="ascii.ecsv")
+            rejected = cache_problem(cached, cone)
         except Exception as exc:  # noqa: BLE001 - a corrupt cache is re-queried
-            corrupt = f"{type(exc).__name__}: {exc}"
+            rejected = f"cache unreadable: {type(exc).__name__}: {exc}"
+        if rejected is None:
+            return cached, {"source": "cache", "cache_path": str(cache_path)}
 
     if _offline():
-        return None, {
-            "source": None,
-            "reason": "offline (AUTOREDUCE_OFFLINE set) and no cached Gaia query",
-        }
-    ra, dec, radius = footprint_cone(wcs, shape, valid)
+        reason = "offline (AUTOREDUCE_OFFLINE set) and no cached Gaia query"
+        if rejected:
+            reason = f"offline (AUTOREDUCE_OFFLINE set) and the Gaia cache is unusable: {rejected}"
+        return None, {"source": None, "reason": reason}
+    ra, dec, radius = cone
     try:
         table = _query_gaia(ra, dec, radius, timeout_s)
     except ImportError as exc:
@@ -168,13 +239,16 @@ def gaia_stars(
         return None, {
             "source": None,
             "reason": f"Gaia query failed ({type(exc).__name__}: {exc})"
-            + (f"; cache unreadable: {corrupt}" if corrupt else ""),
+            + (f"; cache unusable: {rejected}" if rejected else ""),
         }
     info = {"source": "query", "cone_deg": [ra, dec, radius]}
+    if rejected:
+        info["cache_rejected"] = rejected
     if cache_path is not None:
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             table.meta["cone_deg"] = [ra, dec, radius]
+            table.meta["gaia_release"] = GAIA_RELEASE
             table.write(cache_path, format="ascii.ecsv", overwrite=True)
             info["cache_path"] = str(cache_path)
         except Exception as exc:  # noqa: BLE001 - an unwritable cache is not fatal
@@ -628,10 +702,6 @@ def saturated_in_exposures(
     dec = np.asarray(dec, dtype=float)
     flagged = np.zeros(ra.size, dtype=bool)
     n_read, errors = 0, []
-    r = int(np.ceil(radius_pix))
-    oy, ox = np.mgrid[-r : r + 1, -r : r + 1]
-    disc = np.hypot(ox, oy) <= radius_pix
-    oy, ox = oy[disc], ox[disc]
     for path in exposures:
         try:
             with fits.open(path) as hdul:
@@ -648,13 +718,7 @@ def saturated_in_exposures(
                         continue
                     wcs = WCS(hdu.header, hdul)
                     x, y = wcs.world_to_pixel_values(ra, dec)
-                    ny, nx = dq.shape
-                    for i in range(ra.size):
-                        xi, yi = int(round(float(x[i]))), int(round(float(y[i])))
-                        xs, ys = xi + ox, yi + oy
-                        inside = (xs >= 0) & (xs < nx) & (ys >= 0) & (ys < ny)
-                        if inside.any() and (dq[ys[inside], xs[inside]] & dq_bits).any():
-                            flagged[i] = True
+                    flagged |= saturated_at_pixels(dq, x, y, dq_bits, radius_pix)
                     read_any = True
                 n_read += int(read_any)
         except Exception as exc:  # noqa: BLE001 - recorded; the cut then has no evidence
@@ -663,3 +727,36 @@ def saturated_in_exposures(
     if errors:
         info["errors"] = errors[:5]
     return flagged, info
+
+
+def saturated_at_pixels(
+    dq: np.ndarray,
+    x: Sequence[float],
+    y: Sequence[float],
+    dq_bits: int,
+    radius_pix: float = 1.5,
+) -> np.ndarray:
+    """
+    Flag pixel positions ``(x, y)`` (0-based) whose DQ pixels within
+    ``radius_pix`` carry any of ``dq_bits``: the per-exposure test behind
+    :func:`saturated_in_exposures`, also used directly on a single native frame
+    (:mod:`autoreduce.psf.frame_epsf`). Non-finite or off-array positions are
+    not flagged.
+    """
+    dq = np.asarray(dq)
+    x = np.atleast_1d(np.asarray(x, dtype=float))
+    y = np.atleast_1d(np.asarray(y, dtype=float))
+    flagged = np.zeros(x.size, dtype=bool)
+    r = int(np.ceil(radius_pix))
+    oy, ox = np.mgrid[-r : r + 1, -r : r + 1]
+    disc = np.hypot(ox, oy) <= radius_pix
+    oy, ox = oy[disc], ox[disc]
+    ny, nx = dq.shape
+    for i in range(x.size):
+        if not (np.isfinite(x[i]) and np.isfinite(y[i])):
+            continue
+        xs, ys = int(round(float(x[i]))) + ox, int(round(float(y[i]))) + oy
+        inside = (xs >= 0) & (xs < nx) & (ys >= 0) & (ys < ny)
+        if inside.any() and (dq[ys[inside], xs[inside]] & int(dq_bits)).any():
+            flagged[i] = True
+    return flagged

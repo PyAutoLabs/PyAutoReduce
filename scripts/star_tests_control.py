@@ -115,7 +115,7 @@ def select_4a(spec, sci, header, exposures, cache_root, work):
     return pl._select_psf_stars(ctx, sci, header)
 
 
-def pooled(rows, keys=("core_rms_frac", "peak_resid_frac", "chi2_nu")):
+def pooled(rows, keys=("core_rms_frac", "peak_resid_frac", "chi2_nu", "core_chi2_per_pixel")):
     out = {"n_rows": len(rows), "n_stars": len({(r["lens"], r["star"]) for r in rows})}
     for k in keys:
         v = [r[k] for r in rows if r.get(k) is not None and np.isfinite(r[k])]
@@ -368,10 +368,12 @@ def report(res):
                          f"{_f(a.get('core_rms_frac'), True)} | {_f(b.get('core_rms_frac'), True)} | "
                          f"{_f(c.get('core_rms_frac'), True)} ({c.get('n_stars', '-')}) | {a.get('n_stars', '-')} |")
         lines += ["", "All 9 project stars (project star_summary.csv: exposures 1.82%, drizzles 7.2-10.9%):", "",
-                  "| image | library code, STDPSF lens | chi2_nu |", "|---|---|---|"]
+                  "| image | library code, STDPSF lens | chi2_nu (fit region) | core chi2 / pixel |",
+                  "|---|---|---|---|"]
         for k in ["all/stdpsf_lens/exposures"] + [f"all/stdpsf_lens/{v}" for v in VARIANTS]:
             a = s.get(k, {})
-            lines.append(f"| {k.split('/')[-1]} | {_f(a.get('core_rms_frac'), True)} | {_f(a.get('chi2_nu'), nd=1)} |")
+            lines.append(f"| {k.split('/')[-1]} | {_f(a.get('core_rms_frac'), True)} | {_f(a.get('chi2_nu'), nd=1)} "
+                         f"| {_f(a.get('core_chi2_per_pixel'), nd=1)} |")
         lines += ["", "Library route-A star selection on each drizzle:", "",
                   "| lens/variant | reference | n selected | route A |", "|---|---|---|---|"]
         for k, v in res["f160w"]["library"].items():

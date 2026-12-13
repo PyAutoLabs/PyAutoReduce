@@ -384,20 +384,7 @@ _NIRC2_XFAIL = (
 )
 
 
-@pytest.mark.parametrize(
-    "rotation_deg",
-    [
-        pytest.param(
-            0.0, id="detector_north_up",
-            marks=pytest.mark.xfail(strict=True, reason=_NIRC2_XFAIL),
-        ),
-        pytest.param(
-            30.0, id="detector_rotated",
-            marks=pytest.mark.xfail(strict=True, reason=_NIRC2_XFAIL),
-        ),
-    ],
-)
-def test_nirc2_mosaic_products(tmp_path, rotation_deg):
+def _nirc2_mosaic(tmp_path, rotation_deg):
     pytest.importorskip("drizzle")
     from autoreduce.drizzle import nirc2_combine
 
@@ -418,12 +405,46 @@ def test_nirc2_mosaic_products(tmp_path, rotation_deg):
     out.mkdir()
     sci = fits.getdata(sci_path).astype(float)
     record = _package(out, adapter, spec, sci, fits.getheader(sci_path))
+    return out, record, east, north, scale
 
-    # The header always claims north-up; the record says the pixels do not
-    # follow it, whatever the rotator did.
+
+@pytest.mark.parametrize("rotation_deg", [0.0, 30.0], ids=["detector_north_up", "detector_rotated"])
+def test_nirc2_mosaic_records_its_current_caveat(tmp_path, rotation_deg):
+    """
+    Today's NIRC2 mosaic (fits_contract.md known deviation): the header claims
+    north-up and the record says the pixels do not follow it, whatever the
+    rotator did. Update this test when phase 6 fixes the mosaic.
+    """
+    out, record, _e, _n, _s = _nirc2_mosaic(tmp_path, rotation_deg)
     _assert_header_contract(out / "data.fits")
     assert record["sky_frame"]["pixels_follow_wcs"] is False
     assert record["sky_frame"]["conforms"] is False
+
+
+@pytest.mark.parametrize(
+    "rotation_deg",
+    [
+        pytest.param(
+            0.0, id="detector_north_up",
+            marks=pytest.mark.xfail(strict=True, reason=_NIRC2_XFAIL),
+        ),
+        pytest.param(
+            30.0, id="detector_rotated",
+            marks=pytest.mark.xfail(strict=True, reason=_NIRC2_XFAIL),
+        ),
+    ],
+)
+def test_nirc2_mosaic_products(tmp_path, rotation_deg):
+    """
+    The final contract only (PyAutoReduce#111, Astra finding 14): pixels that
+    follow the north-up header and the known sky offset recovered. Fails
+    today; a real fix shows as an unexpected pass, which strict xfail turns
+    into a failure asking for the marker (and the caveat test) to go.
+    """
+    out, record, east, north, scale = _nirc2_mosaic(tmp_path, rotation_deg)
+    _assert_header_contract(out / "data.fits")
+    assert record["sky_frame"]["pixels_follow_wcs"] is True
+    assert record["sky_frame"]["conforms"] is True
     _assert_known_answer(out / "data.fits", east, north, scale, tol=0.1)
 
 

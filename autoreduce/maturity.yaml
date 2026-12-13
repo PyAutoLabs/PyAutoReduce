@@ -59,13 +59,13 @@ rows:
       status: failed
       ruled: true
       date: 2026-12-13
-      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879
+      evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f160w.md
       note: Drizzled stars leave 3.6-5.0% core residuals; not publication quality in the reduce_hst_f160w project's own words.
     bar2_lensing:
       status: failed
       ruled: true
       date: 2026-12-13
-      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879
+      evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f160w.md
       note: Every drizzle leaves a lens-core checkerboard; not publication quality in the reduce_hst_f160w project's own words.
 
   - instrument: hst_wfc3_ir
@@ -75,13 +75,13 @@ rows:
       status: in_research
       ruled: true
       date: 2026-12-13
-      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879
+      evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f160w.md
       note: Passes with the project's scripts (0.8% core RMS); not yet with library code.
     bar2_lensing:
       status: in_research
       ruled: true
       date: 2026-12-13
-      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879
+      evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f160w.md
       note: Fitting the four exposures removes the checkerboard; not yet with library code.
 
   - instrument: hst_wfc3_uvis

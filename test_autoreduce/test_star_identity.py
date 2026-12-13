@@ -80,6 +80,14 @@ def _gaia_table(wcs, xy, g=19.0):
     )
 
 
+def _write_cache(table, cache_dir, wcs=None, shape=(N, N), cone=None):
+    """Write ``table`` as the Gaia cache, recording a cone covering the footprint."""
+    table.meta["cone_deg"] = list(cone) if cone is not None else list(
+        si.footprint_cone(wcs if wcs is not None else _wcs(), shape)
+    )
+    table.write(cache_dir / si.CACHE_NAME, format="ascii.ecsv", overwrite=True)
+
+
 def _acs():
     return instruments.get("acs_wfc")
 
@@ -118,7 +126,7 @@ def test_gaia_prior_keeps_the_stars_and_drops_the_galaxies(tmp_path):
     img = _field()
     # Gaia's reference epoch differs from the observation; no epoch is given
     # here, so positions are used as cached.
-    _gaia_table(_wcs(), STAR_XY).write(tmp_path / si.CACHE_NAME, format="ascii.ecsv")
+    _write_cache(_gaia_table(_wcs(), STAR_XY), tmp_path)
     table, rec = _select(img, _acs(), tmp_path)
     assert rec["reference"] == "gaia"
     assert rec["gaia"]["source"] == "cache"
@@ -198,6 +206,99 @@ def test_query_is_cached_and_reused(tmp_path, monkeypatch):
     assert info3["source"] == "cache" and len(third) == len(first)
 
 
+def test_cache_not_covering_the_footprint_is_requeried_online(tmp_path, monkeypatch):
+    """#111 Astra finding 7: a cache from a smaller cone is not accepted as complete."""
+    small = _wcs()
+    _write_cache(_gaia_table(small, STAR_XY[:3]), tmp_path, shape=(N // 4, N // 4))
+    monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+    calls = []
+
+    def fake_query(ra, dec, radius, timeout_s):
+        calls.append(radius)
+        return _gaia_table(_wcs(), STAR_XY)
+
+    monkeypatch.setattr(si, "_query_gaia", fake_query)
+    table, info = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert info["source"] == "query" and len(calls) == 1
+    assert "does not contain" in info["cache_rejected"]
+    assert len(table) == len(STAR_XY)
+    # The rewritten cache now covers the footprint and is reused.
+    again, info2 = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert info2["source"] == "cache" and len(calls) == 1 and len(again) == len(STAR_XY)
+
+
+def test_cache_not_covering_the_footprint_offline_falls_back_with_reason(tmp_path):
+    _write_cache(_gaia_table(_wcs(), STAR_XY[:3]), tmp_path, shape=(N // 4, N // 4))
+    table, info = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert table is None and info["source"] is None
+    assert "offline" in info["reason"] and "does not contain" in info["reason"]
+    # Another pointing under the same dataset name: also refused.
+    ra, dec, r = si.footprint_cone(_wcs(), (N, N))
+    _write_cache(_gaia_table(_wcs(), STAR_XY), tmp_path, cone=(ra + 1.0, dec, r))
+    table, info = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert table is None and "does not contain" in info["reason"]
+
+
+def test_cache_without_a_recorded_cone_is_not_trusted(tmp_path):
+    _gaia_table(_wcs(), STAR_XY).write(tmp_path / si.CACHE_NAME, format="ascii.ecsv")
+    table, info = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert table is None and "no query cone" in info["reason"]
+
+
+def test_malformed_cache_is_rejected_and_matching_never_raises(tmp_path):
+    bad = _gaia_table(_wcs(), STAR_XY)
+    bad.remove_column("ra")
+    _write_cache(bad, tmp_path)
+    table, info = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert table is None and "'ra'" in info["reason"]
+    stars, rec = _select(_field(), _acs(), tmp_path)
+    assert rec["reference"] == "locus" and "'ra'" in rec["reason"]
+
+
+def test_gaia_query_is_bounded_and_leaves_no_blocking_thread(monkeypatch):
+    """#111 Astra finding 8: a hung request returns at the timeout on a daemon thread."""
+    import threading
+    import time
+    import types
+
+    release = threading.Event()
+
+    class HungGaia:
+        @staticmethod
+        def launch_job(adql):
+            release.wait(30)
+            raise ConnectionError("released")
+
+    module = types.ModuleType("astroquery.gaia")
+    module.Gaia = HungGaia
+    monkeypatch.setitem(sys.modules, "astroquery.gaia", module)
+    before = set(threading.enumerate())
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            si._query_gaia(150.0, 2.0, 0.01, timeout_s=0.3)
+        assert time.monotonic() - t0 < 5.0
+        new = [t for t in threading.enumerate() if t not in before and t.is_alive()]
+        assert new and all(t.daemon for t in new)  # interpreter exit does not wait
+    finally:
+        release.set()
+
+
+def test_gaia_query_errors_in_the_worker_reach_the_caller(monkeypatch):
+    import types
+
+    class DeadGaia:
+        @staticmethod
+        def launch_job(adql):
+            raise ConnectionError("refused")
+
+    module = types.ModuleType("astroquery.gaia")
+    module.Gaia = DeadGaia
+    monkeypatch.setitem(sys.modules, "astroquery.gaia", module)
+    with pytest.raises(ConnectionError, match="refused"):
+        si._query_gaia(150.0, 2.0, 0.01, timeout_s=5.0)
+
+
 def test_match_candidates_measures_a_bulk_offset():
     rng = np.random.default_rng(3)
     truth = rng.uniform(50, 550, (12, 2))
@@ -252,7 +353,7 @@ def test_gaia_stars_are_kept_by_the_locus_when_too_few_for_the_gaia_route(tmp_pa
     """Three Gaia stars (< MIN_STARS) are kept even off the anchored locus."""
     broad = [(x, y) for x, y in GALAXY_XY[:3]]
     img = _field()
-    _gaia_table(_wcs(), broad).write(tmp_path / si.CACHE_NAME, format="ascii.ecsv")
+    _write_cache(_gaia_table(_wcs(), broad), tmp_path)
     table, rec = _select(img, _acs(), tmp_path)
     assert rec["reference"] == "locus"
     assert "3 usable Gaia DR3 stars" in rec["reason"]

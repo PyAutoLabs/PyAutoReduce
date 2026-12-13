@@ -196,8 +196,9 @@ class TestDrizzledGrid:
         PyAutoReduce#119 (second Astra review, finding 1): a 100 s and a 1000 s
         electron-valued exposure with different PSFs and skies give the kernel
         the science mosaic's IVM-weighted mean of their PSFs, not a mix that
-        over-weights the short exposure (a common injected count) or ignores
-        the sky (a re-measured blank-frame sky).
+        over-weights the short exposure (a common injected count) or uses a
+        re-measured blank-frame sky. With skymethod globalmin+match the science
+        IVM sky is the global minimum on every exposure (drizzlepac, measured).
         """
         from astropy.wcs import WCS
 
@@ -220,7 +221,8 @@ class TestDrizzledGrid:
 
         r = np.arange(41) - 20
         yy, xx = np.meshgrid(r, r, indexing="ij")
-        w = {n: t[n] ** 2 / (sky[n] + READ_NOISE ** 2) for n in t}
+        ivm_sky = min(sky.values())
+        w = {n: t[n] ** 2 / (ivm_sky + READ_NOISE ** 2) for n in t}
         expected = sum(w[n] * np.exp(-(xx ** 2 + yy ** 2) / (2 * sigma[n] ** 2)) / (2 * np.pi * sigma[n] ** 2)
                        for n in t) / sum(w.values())
         expected /= expected.sum()
@@ -229,9 +231,20 @@ class TestDrizzledGrid:
         injected = {rec["file"]: rec["injected"] for rec in records}
         assert injected["b_flt.fits"] == pytest.approx(10 * injected["a_flt.fits"])
         assert {rec["file"]: rec["mdrizsky"] for rec in records} == sky
+        assert {rec["ivm_sky"] for rec in records} == {ivm_sky}
         # ERR is kept: the ERR weight type would match the science weights too.
         from astropy.io import fits
         assert (fits.getdata(tmp_path / "work" / "frames" / "a_flt.fits", ("ERR", 1)) == 7.0).all()
+
+    @pytest.mark.parametrize("skymethod, expected", [("globalmin+match", {60.0}), ("localmin", {60.0, 600.0})])
+    def test_ivm_sky_follows_the_sky_method(self, tmp_path, skymethod, expected):
+        from astropy.io import fits
+
+        paths = [_write_exposure(tmp_path / f"{n}_flt.fits", mdrizsky=v, rootname=n)
+                 for n, v in (("a", 60.0), ("b", 600.0))]
+        skies = stdpsf._set_ivm_sky(paths, skymethod)
+        assert set(skies.values()) == expected
+        assert {fits.getheader(p, ("SCI", 1))["MDRIZSKY"] for p in paths} == expected
 
     def test_relative_work_dir(self, ir_setup, monkeypatch):
         """Finding 6: a relative work_dir still finds its copies after the chdir into the drizzle dir."""

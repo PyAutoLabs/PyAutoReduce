@@ -620,6 +620,35 @@ def _check_same_grid(psf_header, sci_header, radec=None, tol_px: float = SAME_GR
     return offset
 
 
+def _set_ivm_sky(copies, skymethod: str) -> Dict[Tuple[str, int], Optional[float]]:
+    """
+    Write into each copy's SCI headers the MDRIZSKY the science IVM used
+    (see :func:`drizzle_library_psf`): the minimum over all chips for a
+    ``globalmin`` sky method, each chip's own value otherwise. A chip without
+    MDRIZSKY keeps none (drizzlepac then uses 0, as the science run would
+    have). Returns ``{(file, extver): sky}``.
+    """
+    from astropy.io import fits
+
+    skies = {}
+    for path in copies:
+        with fits.open(path) as hdul:
+            for h in hdul:
+                if h.name == "SCI":
+                    v = h.header.get("MDRIZSKY")
+                    skies[(Path(path).name, int(h.ver))] = None if v is None else float(v)
+    known = [v for v in skies.values() if v is not None and np.isfinite(v)]
+    if "globalmin" in skymethod.lower() and known:
+        common = float(min(known))
+        skies = {k: common for k in skies}
+        for path in copies:
+            with fits.open(path, mode="update") as hdul:
+                for h in hdul:
+                    if h.name == "SCI":
+                        h.header["MDRIZSKY"] = (common, "science IVM sky (global minimum)")
+    return skies
+
+
 # The common count rate (e-/s) of the rendered point. Its value is irrelevant
 # (the cut is renormalised); what matters is that every exposure sees the same
 # rate, as a real star's is.
@@ -657,15 +686,24 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
       the header dark current and read noise, and ``sky = subtractedSky``
       (the MDRIZSKY the sky step subtracted; times the exposure time for e-/s
       data); masks it with the DQ bits; and scales it by
-      ``wt_scl = EXPTIME**2 / scale**4``. The blank copies keep their headers
-      (flat, dark, read noise, EXPTIME) and the science run's MDRIZSKY, but
-      the sky step would re-measure a sky of ~0 on a blank frame and so
-      over-weight exposures with a bright sky. The sky step is therefore
-      off (``skysub=False``): drizzlepac then takes ``subtractedSky`` from each
-      chip's MDRIZSKY (the science value) and subtracts nothing from the blank
-      SCI. ERR is kept unchanged, so an ``ERR`` weight type would match too.
-      The CR bit is cleared and treated as good (the star pass's rule), so
-      only CR-masked pixels carry a different weight from the science mosaic.
+      ``wt_scl = EXPTIME**2 / scale**4``.
+
+      Which sky? Measured on slacs0946+1006 F814W (PyAutoReduce#119 witness,
+      drizzlepac 3.x, probing ``buildIVMmask``): with ``skymethod=
+      "globalmin+match"`` the science IVM uses the *global minimum* sky
+      (the same value on every chip and exposure), not the per-exposure
+      matched MDRIZSKY that ends up in the headers; with the sky step off
+      drizzlepac uses each chip's header MDRIZSKY. A blank frame's sky step
+      would measure ~0 and over-weight bright-sky exposures, so the sky step
+      is off (``skysub=False``, nothing is subtracted from the blank SCI) and
+      every copy's MDRIZSKY is set to the sky the science IVM used: the
+      minimum MDRIZSKY over the exposures for a ``globalmin`` sky method
+      (the matched minimum-sky image carries the global value), the chip's
+      own MDRIZSKY otherwise. With that, the library-PSF drizzle's weight map
+      equals the science weight map except at CR-masked pixels. The copies
+      keep their other headers (flat, dark, read noise, EXPTIME) and ERR, so
+      an ``ERR`` weight type would match too. The CR bit is cleared and
+      treated as good (the star pass's rule).
     """
     import warnings
 
@@ -716,9 +754,12 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     if not records:
         raise RuntimeError("the target falls on no exposure chip; no library PSF can be rendered")
     kwargs = combine_mod.star_pass_kwargs_for(spec, adapter, len(copies))
-    # The science sky record (MDRIZSKY) stays the IVM sky term; a blank
-    # frame's sky is never re-measured (see the docstring).
+    # The IVM sky term is the sky the science IVM used; a blank frame's sky is
+    # never re-measured (see the docstring).
     kwargs["skysub"] = False
+    ivm_sky = _set_ivm_sky(copies, str(kwargs.get("skymethod", "localmin")))
+    for rec in records:
+        rec["ivm_sky"] = ivm_sky.get((rec["file"], rec["extver"]))
     output_name = f"{spec.name}_stdpsf".lower()
     if drizzle_fn is None:
         from drizzlepac import astrodrizzle

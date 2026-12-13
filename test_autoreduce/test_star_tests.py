@@ -332,6 +332,73 @@ def test_native_vs_drizzled_ratio_true_psf_below_one_wrong_drizzled_psf_above():
     assert all(r["n_exposures"] == 4 for r in good["rows"])
 
 
+def _same_residual_on_two_grids(sigma=1.2, amp=0.02, flux=1e4):
+    """
+    One exposure (0.1" pixels) and a "drizzle" at half the scale (0.05") of
+    the same sky: pixel-integrated Gaussian stars plus one residual field,
+    nonzero only in each star's central 3 x 3 native pixels and split
+    equally over the 2 x 2 output pixels of each native pixel. Noise-free.
+    No real change between the grids (PyAutoReduce#113, Astra finding 5).
+    """
+    n = 64
+    stars = [(20.0, 20.0), (44.0, 20.0), (20.0, 44.0), (44.0, 44.0)]
+    pattern = amp * flux * np.array([[0.25, -0.5, 0.25], [-0.5, 1.0, -0.5], [0.25, -0.5, 0.25]])
+    nat = np.zeros((n, n))
+    resid = np.zeros((n, n))
+    fine = np.zeros((2 * n, 2 * n))
+    for (u, v) in stars:
+        nat += gaussian_image(nat.shape, u, v, sigma, flux)
+        # Native pixel i covers fine pixels 2i, 2i + 1: native u -> fine 2u + 0.5.
+        fine += gaussian_image(fine.shape, 2 * u + 0.5, 2 * v + 0.5, 2 * sigma, flux)
+        iu, iv = int(u), int(v)
+        resid[iv - 1: iv + 2, iu - 1: iu + 2] += pattern
+    nat += resid
+    fine += np.kron(resid, np.ones((2, 2))) / 4.0
+    exp = st.Image(name="exp0_1", sci=nat, var=np.full(nat.shape, 1e-2), bad=np.zeros(nat.shape, bool),
+                   wcs=_wcs((U0, U0), NATIVE_DEG))
+    mos = st.Image(name="drizzle", sci=fine, var=np.full(fine.shape, 1e-2 / 16),
+                   bad=np.zeros(fine.shape, bool), wcs=_wcs((2 * U0 + 0.5, 2 * U0 + 0.5), NATIVE_DEG / 2))
+    return [exp], mos, radec_of(stars), sigma
+
+
+def test_native_vs_drizzled_matched_aperture_is_scale_invariant():
+    """Half the native scale, same residual on the sky: matched ~1, the old T7 ~0.5."""
+    exposures, mosaic, radec, sigma = _same_residual_on_two_grids()
+    res = st.native_vs_drizzled_ratio(exposures, mosaic, radec, st.model_psf(GaussModel(sigma)),
+                                      st.model_psf(GaussModel(2 * sigma)), native_scale=0.1,
+                                      mosaic_scale=0.05)
+    s = res["summary"]
+    assert s["headline"] == "ratio_matched"
+    assert s["n_stars_matched"] == 4 and s["n_stars"] == 4
+    assert s["ratio_matched"] == pytest.approx(1.0, abs=0.05)
+    assert s["median_ratio_drizzled_over_native"] == pytest.approx(0.5, abs=0.05)
+    assert s["aperture_arcsec"] == pytest.approx(0.3)
+    assert s["aperture_pix"] == pytest.approx({"native": 3.0, "drizzle": 6.0})
+    # Unequal scales: the T7 number is not interpreted.
+    assert s["ratio_t7_equal_scale"] is None and "differs from the native" in s["ratio_t7_equal_scale_reason"]
+    for r in res["rows"]:
+        assert {"ratio", "ratio_matched", "R_native_matched", "R_drizzled_matched"} <= set(r)
+    # Scales default to the images' WCS.
+    auto = st.native_vs_drizzled_ratio(exposures, mosaic, radec, st.model_psf(GaussModel(sigma)),
+                                       st.model_psf(GaussModel(2 * sigma)))
+    assert auto["summary"]["pixel_scale"] == pytest.approx({"native": 0.1, "drizzle": 0.05})
+    assert auto["summary"]["ratio_matched"] == pytest.approx(s["ratio_matched"])
+
+
+def test_native_vs_drizzled_equal_scale_reports_t7():
+    sigma = 1.6
+    exposures, mosaic, offsets = make_field(sigma, STARS, flux=5e4, scale=1.0, offsets=IRREGULAR)
+    res = st.native_vs_drizzled_ratio(exposures, mosaic, radec_of(STARS), st.model_psf(GaussModel(sigma)),
+                                      st.kernel_psf(drizzled_kernel(sigma, offsets, scale=1.0)),
+                                      native_scale=0.1, mosaic_scale=0.1)
+    s = res["summary"]
+    assert s["ratio_t7_equal_scale"] == s["median_ratio_drizzled_over_native"]
+    assert s["ratio_t7_equal_scale_reason"] is None
+    # Equal scales and the default aperture (the 7 x 7 stamp's inscribed circle):
+    # matched and T7 measure nearly the same thing.
+    assert s["ratio_matched"] == pytest.approx(s["ratio_t7_equal_scale"], rel=0.25)
+
+
 def test_save_stamps_roundtrip(tmp_path):
     sigma = 2.0
     _exp, mosaic, offsets = make_field(sigma, STARS)

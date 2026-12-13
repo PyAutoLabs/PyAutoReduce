@@ -16,8 +16,10 @@ them. Three tests, promoted from the science projects that first ran them
   other half (a fair test of any star-built route).
 * :func:`native_vs_drizzled_ratio` — the same stars, the same PSF, fitted on
   each exposure and on the drizzle; median ratio of the fractional model
-  residuals. Below 1: combining exposures removes per-exposure error and adds
-  none; above 1: the combination adds PSF error.
+  residuals over one matched angular aperture, normalised by pixel area
+  (the headline; the historical fixed-stamp T7 ratio is reported only when
+  the output and native scales agree). Below 1: combining exposures removes
+  per-exposure error and adds none; above 1: the combination adds PSF error.
 
 plus :func:`pixels_per_fwhm`, the sampling fact that predicts which data
 drizzle cleanly (ACS F814W 1.65, WFC3/IR F160W 1.31 native pixels per FWHM).
@@ -754,6 +756,54 @@ def heldout_chi2(
 # (c) Native against drizzled
 
 
+# Equal-scale tolerance of the historical T7 ratio: output and native pixel
+# scales within this relative difference count as equal (ACS 0.05" on a
+# ~0.0497" distorted native grid; WFC3/IR 0.13" on 0.128").
+T7_EQUAL_SCALE_RTOL = 0.02
+# Default matched aperture radius, in native pixels (T7's 7 x 7 stamp half-size).
+MATCHED_APERTURE_NATIVE = 3.0
+# Fraction of the aperture's pixels a native matched fit needs good.
+MATCHED_MIN_GOOD_FRAC = 0.8
+
+
+def image_pixel_scale(image: Image) -> Optional[float]:
+    """
+    ``image.pixel_scale`` when set, else the geometric-mean pixel scale of its
+    WCS at the reference pixel (arcsec / pixel), else None.
+    """
+    if image.pixel_scale:
+        return float(image.pixel_scale)
+    if image.wcs is None:
+        return None
+    from astropy.wcs.utils import proj_plane_pixel_scales
+
+    try:
+        s = np.asarray(proj_plane_pixel_scales(image.wcs.celestial), dtype=float) * 3600.0
+    except Exception:  # noqa: BLE001 - a WCS without a celestial part
+        return None
+    return float(np.sqrt(abs(s[0] * s[1]))) if np.all(np.isfinite(s)) and np.all(s > 0) else None
+
+
+def _aperture(stamp: "Stamp", radius_pix: float) -> np.ndarray:
+    """Pixels whose centres lie within ``radius_pix`` of the stamp's predicted star position."""
+    yy, xx = np.indices(stamp.data.shape)
+    cx, cy = stamp.centre
+    return np.hypot(xx - cx, yy - cy) <= radius_pix
+
+
+def _matched_fracs(fit: Dict, scale: float, ref_scale: float) -> Tuple[float, float]:
+    """
+    Pixel-area-normalised residual and noise fractions over a fit's used pixels:
+    ``sqrt(sum resid**2 * A_ref / A_pix) / flux`` and the same with ``var``.
+    """
+    area = (ref_scale / scale) ** 2
+    flux = fit["flux"] if fit["flux"] != 0 else np.nan
+    used = fit["used"]
+    var = fit["_var"]
+    return (float(np.sqrt((fit["resid"][used] ** 2).sum() * area) / flux),
+            float(np.sqrt(var[used].sum() * area) / flux))
+
+
 def native_vs_drizzled_ratio(
     exposures: Iterable[Image],
     mosaic: Image,
@@ -767,33 +817,71 @@ def native_vs_drizzled_ratio(
     min_good: int = 40,
     model_dominated_factor: float = 2.0,
     star_ids: Optional[Sequence[str]] = None,
+    native_scale: Optional[float] = None,
+    mosaic_scale: Optional[float] = None,
+    aperture_arcsec: Optional[float] = None,
+    equal_scale_rtol: float = T7_EQUAL_SCALE_RTOL,
 ) -> Dict:
     """
-    Native against drizzled residual ratio (F814W project T7).
+    Native against drizzled residual ratio (F814W project T7), with the
+    matched-aperture headline (PyAutoReduce#113, Astra finding 5).
 
     The same stars and the same PSF, fitted (a) on every exposure chip and
-    (b) on the drizzled mosaic, both on ``(2 half + 1)`` (7 x 7) stamps at the
-    nearest pixel with flux >= 0, shift within ``+-shift_bound`` and constant
-    sky free:
+    (b) on the drizzled mosaic, with flux >= 0, shift within ``+-shift_bound``
+    and constant sky free. Two measurements per star:
 
-    * native stamps need the 3 x 3 core all good, at least ``min_good`` good
-      pixels, the stamp 2 pixels inside the chip and (``peak_range``) a peak
-      inside the unsaturated, well-exposed range in exposure units;
-    * drizzled stamps need every pixel finite with positive variance.
+    **Matched aperture (the headline, ``ratio_matched``).** Each grid is fitted
+    over the pixels whose centres lie within one angular aperture of the
+    star's predicted position: radius ``aperture_arcsec`` (default 3 native
+    pixels, T7's stamp half-size, in arcsec), i.e. ``aperture_arcsec /
+    scale`` pixels on each grid, with the shift bound converted to the same
+    angle. Pixels are counted whole (centre inside the circle; no fractional
+    pixel weights), so the two apertures agree in area to within a fraction
+    of a native pixel. The residual fraction is normalised by pixel area::
 
-    Metric: ``R = sqrt(sum resid**2) / flux`` over the good pixels and the
-    noise-only expectation ``N = sqrt(sum var) / flux``; native R and N are
-    averaged over the exposures a star passes in. Per star
-    ``ratio = R_drizzled / R_native``; summary medians, also over the
-    model-dominated stars (``R_native > model_dominated_factor * N_native``).
-    Below 1, combining exposures removes per-exposure error and adds none.
+        R_matched = sqrt(sum resid**2 * A_native / A_pix) / flux
+
+    which is the integral of the squared residual surface brightness over the
+    aperture, made dimensionless; it does not depend on the image units (per
+    pixel or per area) and equals T7's R on the native grid. A residual field
+    that is the same on the sky gives ``ratio_matched`` = 1 at any output
+    scale, so below 1 means the combination really removed error.
+
+    **Historical T7 (``ratio_t7_equal_scale``).** ``(2 half + 1)`` (7 x 7)
+    stamps on both grids and ``R = sqrt(sum resid**2) / flux``: native stamps
+    need the 3 x 3 core all good, at least ``min_good`` good pixels, the stamp
+    2 pixels inside the chip and (``peak_range``) a peak inside the
+    unsaturated, well-exposed range in exposure units; drizzled stamps need
+    every pixel finite with positive variance. Fixed pixel stamps cover a
+    smaller patch of sky on a finer grid and the Euclidean norm falls with
+    pixel area (half the native scale alone halves R), so the number is only
+    reported when the output and native scales agree within
+    ``equal_scale_rtol``; otherwise it is None with the reason. The raw
+    medians stay under their historical keys for project reproduction.
+
+    Native R and N are averaged over the exposures a star passes in (the
+    native T7 selection applies to both measurements). Per star ``ratio =
+    R_drizzled / R_native``; summary medians, also over the model-dominated
+    stars (``R_native > model_dominated_factor * N_native``).
+
+    ``native_scale`` / ``mosaic_scale`` (arcsec / pixel) default to each
+    image's :func:`image_pixel_scale`.
     """
     radec = np.atleast_2d(np.asarray(stars_radec, dtype=float))
     ids = _star_ids(len(radec), star_ids)
     native: Dict[str, List[Dict]] = {}
     stamps: Dict[str, Dict] = {}
     kw = dict(r_fit=None, shift_bound=shift_bound, min_pixels=min_good, require_core=False)
+    nat_scales: List[float] = []
+    ref_scale = native_scale
     for image in exposures:
+        scale_i = native_scale if native_scale else image_pixel_scale(image)
+        if scale_i:
+            nat_scales.append(scale_i)
+        if ref_scale is None:
+            ref_scale = scale_i
+        ap_arcsec = aperture_arcsec if aperture_arcsec else (MATCHED_APERTURE_NATIVE * ref_scale
+                                                             if ref_scale else None)
         xy = image.world_to_pixel(radec[:, 0], radec[:, 1])
         for sid, (x, y) in zip(ids, xy):
             st = image.stamp(x, y, half, margin=2)
@@ -810,48 +898,126 @@ def native_vs_drizzled_ratio(
             fit = fit_star(st.data, st.var, render, centre=st.centre, bad=st.bad, **kw)
             if fit is None:
                 continue
-            native.setdefault(sid, []).append({"image": image.name, **_scalars(fit)})
+            entry = {"image": image.name, **_scalars(fit), "R_matched": None, "N_matched": None}
             stamps[f"ratio/exposure/{sid}/{image.name}"] = _arrays(fit)
+            if scale_i and ap_arcsec:
+                mfit = _matched_fit(image, x, y, native_psf, ap_arcsec / scale_i, shift_bound,
+                                    min_good_frac=MATCHED_MIN_GOOD_FRAC, margin=2)
+                if mfit is not None:
+                    entry["R_matched"], entry["N_matched"] = _matched_fracs(mfit, scale_i, ref_scale)
+                    stamps[f"ratio_matched/exposure/{sid}/{image.name}"] = _arrays(mfit)
+            native.setdefault(sid, []).append(entry)
 
+    mos_scale = mosaic_scale if mosaic_scale else image_pixel_scale(mosaic)
+    nat_scale = ref_scale if ref_scale else (float(np.median(nat_scales)) if nat_scales else None)
+    ap_arcsec = aperture_arcsec if aperture_arcsec else (MATCHED_APERTURE_NATIVE * nat_scale
+                                                         if nat_scale else None)
     rows = []
     keep = [i for i, sid in enumerate(ids) if sid in native]
     xy = mosaic.world_to_pixel(radec[keep, 0], radec[keep, 1]) if keep else np.zeros((0, 2))
     for i, (x, y) in zip(keep, xy):
         sid = ids[i]
-        st = mosaic.stamp(x, y, half)
-        if st is None or st.bad.any():
-            continue
-        render = lambda dx, dy, st=st, x=x, y=y: drizzled_psf(st, x, y, dx, dy)  # noqa: E731
-        if not np.all(np.isfinite(render(0.0, 0.0))):
-            continue
-        fit = fit_star(st.data, st.var, render, centre=st.centre, bad=st.bad, r_fit=None,
-                       shift_bound=shift_bound, min_pixels=1, require_core=False)
-        if fit is None:
-            continue
-        stamps[f"ratio/drizzle/{sid}"] = _arrays(fit)
         nat = native[sid]
-        r_nat = float(np.mean([n["resid_frac"] for n in nat]))
-        rows.append({"star": sid, "n_exposures": len(nat),
-                     "R_native": r_nat, "N_native": float(np.mean([n["noise_frac"] for n in nat])),
-                     "R_drizzled": fit["resid_frac"], "N_drizzled": fit["noise_frac"],
-                     "chi2_native": float(np.mean([n["chi2_nu"] for n in nat])),
-                     "chi2_drizzled": fit["chi2_nu"],
-                     "ratio": fit["resid_frac"] / r_nat if r_nat > 0 else None})
-    md = [r for r in rows if r["R_native"] > model_dominated_factor * r["N_native"]]
+        row = {"star": sid, "n_exposures": len(nat)}
+        st = mosaic.stamp(x, y, half)
+        fit = None
+        if st is not None and not st.bad.any():
+            render = lambda dx, dy, st=st, x=x, y=y: drizzled_psf(st, x, y, dx, dy)  # noqa: E731
+            if np.all(np.isfinite(render(0.0, 0.0))):
+                fit = fit_star(st.data, st.var, render, centre=st.centre, bad=st.bad, r_fit=None,
+                               shift_bound=shift_bound, min_pixels=1, require_core=False)
+        if fit is not None:
+            stamps[f"ratio/drizzle/{sid}"] = _arrays(fit)
+            r_nat = float(np.mean([n["resid_frac"] for n in nat]))
+            row.update({"R_native": r_nat, "N_native": float(np.mean([n["noise_frac"] for n in nat])),
+                        "R_drizzled": fit["resid_frac"], "N_drizzled": fit["noise_frac"],
+                        "chi2_native": float(np.mean([n["chi2_nu"] for n in nat])),
+                        "chi2_drizzled": fit["chi2_nu"],
+                        "ratio": fit["resid_frac"] / r_nat if r_nat > 0 else None})
+        nat_m = [n for n in nat if n["R_matched"] is not None]
+        mfit = None
+        if nat_m and mos_scale and ap_arcsec and nat_scale:
+            mfit = _matched_fit(mosaic, x, y, drizzled_psf, ap_arcsec / mos_scale,
+                                shift_bound * nat_scale / mos_scale, min_good_frac=1.0, margin=0)
+        if mfit is not None:
+            stamps[f"ratio_matched/drizzle/{sid}"] = _arrays(mfit)
+            rm_nat = float(np.mean([n["R_matched"] for n in nat_m]))
+            rm_drz, nm_drz = _matched_fracs(mfit, mos_scale, nat_scale)
+            row.update({"n_exposures_matched": len(nat_m), "R_native_matched": rm_nat,
+                        "N_native_matched": float(np.mean([n["N_matched"] for n in nat_m])),
+                        "R_drizzled_matched": rm_drz, "N_drizzled_matched": nm_drz,
+                        "ratio_matched": rm_drz / rm_nat if rm_nat > 0 else None})
+        if fit is not None or mfit is not None:
+            rows.append(row)
+
+    t7 = [r for r in rows if "R_drizzled" in r]
+    md = [r for r in t7 if r["R_native"] > model_dominated_factor * r["N_native"]]
+    mt = [r for r in rows if "R_drizzled_matched" in r]
+    md_m = [r for r in mt if r["R_native_matched"] > model_dominated_factor * r["N_native_matched"]]
+    t7_ratio = _median(r["ratio"] for r in t7)
+    if not (nat_scale and mos_scale):
+        equal, reason = False, "pixel scales unknown: the T7 ratio cannot be interpreted"
+    else:
+        equal = abs(mos_scale / nat_scale - 1.0) <= equal_scale_rtol
+        reason = None if equal else (
+            f"output scale {mos_scale:.4g}\" differs from the native {nat_scale:.4g}\": fixed pixel stamps "
+            "cover different sky and R falls with pixel area, so the T7 ratio is not interpreted")
     summary = {
-        "n_stars": len(rows),
+        "headline": "ratio_matched",
+        "ratio_matched": _median(r.get("ratio_matched") for r in mt),
+        "ratio_matched_model_dominated": _median(r.get("ratio_matched") for r in md_m),
+        "n_stars_matched": len(mt),
+        "n_model_dominated_matched": len(md_m),
+        "median_R_native_matched": _median(r["R_native_matched"] for r in mt),
+        "median_R_drizzled_matched": _median(r["R_drizzled_matched"] for r in mt),
+        "aperture_arcsec": ap_arcsec,
+        "aperture_pix": {"native": ap_arcsec / nat_scale if ap_arcsec and nat_scale else None,
+                         "drizzle": ap_arcsec / mos_scale if ap_arcsec and mos_scale else None},
+        "pixel_scale": {"native": nat_scale, "drizzle": mos_scale},
+        "matched_metric": ("R = sqrt(sum resid^2 * A_native / A_pix) / flux over pixels whose centres lie "
+                           "within the aperture; whole pixels, no fractional weights"),
+        "ratio_t7_equal_scale": t7_ratio if equal else None,
+        "ratio_t7_equal_scale_reason": reason,
+        # Historical T7 (fixed pixel stamps), kept for project reproduction.
+        "n_stars": len(t7),
         "n_model_dominated": len(md),
-        "median_ratio_drizzled_over_native": _median(r["ratio"] for r in rows),
+        "median_ratio_drizzled_over_native": t7_ratio,
         "median_ratio_model_dominated": _median(r["ratio"] for r in md),
-        "median_R_native": _median(r["R_native"] for r in rows),
-        "median_N_native": _median(r["N_native"] for r in rows),
-        "median_R_drizzled": _median(r["R_drizzled"] for r in rows),
-        "median_N_drizzled": _median(r["N_drizzled"] for r in rows),
-        "median_chi2_native": _median(r["chi2_native"] for r in rows),
-        "median_chi2_drizzled": _median(r["chi2_drizzled"] for r in rows),
+        "median_R_native": _median(r["R_native"] for r in t7),
+        "median_N_native": _median(r["N_native"] for r in t7),
+        "median_R_drizzled": _median(r["R_drizzled"] for r in t7),
+        "median_N_drizzled": _median(r["N_drizzled"] for r in t7),
+        "median_chi2_native": _median(r["chi2_native"] for r in t7),
+        "median_chi2_drizzled": _median(r["chi2_drizzled"] for r in t7),
         "stamp": f"{2 * half + 1} x {2 * half + 1}",
     }
     return {"rows": rows, "summary": summary, "stamps": stamps}
+
+
+def _matched_fit(image: Image, x: float, y: float, psf: PSF, radius_pix: float, shift_bound: float,
+                 *, min_good_frac: float, margin: int) -> Optional[Dict]:
+    """
+    Fit one star over a circular aperture of ``radius_pix`` about its
+    predicted position (the matched-aperture measurement). Needs at least
+    ``min_good_frac`` of the aperture's pixels good (1.0: all of them).
+    """
+    st = image.stamp(x, y, int(np.ceil(radius_pix - 1e-9)), margin=margin)
+    if st is None:
+        return None
+    ap = _aperture(st, radius_pix)
+    n_ap = int(ap.sum())
+    n_good = int((ap & ~st.bad).sum())
+    if n_ap == 0 or n_good < max(int(np.ceil(min_good_frac * n_ap - 1e-9)), 1):
+        return None
+    render = lambda dx, dy, st=st: psf(st, x, y, dx, dy)  # noqa: E731
+    if not np.all(np.isfinite(render(0.0, 0.0))):
+        return None
+    fit = fit_star(st.data, st.var, render, centre=st.centre, bad=st.bad, r_fit=radius_pix,
+                   shift_bound=shift_bound, min_pixels=min(n_good, MIN_FIT_PIXELS), require_core=False)
+    if fit is None:
+        return None
+    fit["_var"] = st.var
+    return fit
 
 
 def strip_stamps(result: Dict) -> Dict:

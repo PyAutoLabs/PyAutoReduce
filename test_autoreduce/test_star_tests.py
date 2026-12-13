@@ -355,8 +355,16 @@ def test_validate_stage_writes_block(tmp_path, monkeypatch):
     assert block["star_reference"] == "gaia"
     assert block["heldout_chi2"]["summary"]["held_out"] is False
     assert block["heldout_chi2"]["summary"]["chi2_nu"]["median"] == pytest.approx(1.0, abs=0.25)
-    assert block["aliasing"]["summary"]["exposures"] == {"skipped": "no calibrated exposures available"}
-    assert block["native_vs_drizzled"] == {"skipped": "no calibrated exposures available"}
+    # Default: mosaic side only; the exposure side is opt-in.
+    assert ctx.spec.validate_exposures is False
+    skip = {"skipped": "validate_exposures=False"}
+    assert block["aliasing"]["summary"]["exposures"] == skip
+    assert block["aliasing"]["summary"]["drizzle"]["n_stars"] > 0
+    assert block["native_vs_drizzled"] == skip
+    assert block["pixels_per_fwhm"]["native"] == skip
+    drz = block["pixels_per_fwhm"]["drizzled_kernel"]
+    assert drz["pixels_per_fwhm"] == pytest.approx(2.3548 * np.sqrt(sigma ** 2 + 1 / 12) * 0.05 / 0.05, rel=0.1)
+    assert "frame_epsf" not in block["timing_s"]
     assert (tmp_path / star_validation.STAMPS_FILE).exists()
     assert block["stamps_file"] == star_validation.STAMPS_FILE
     import json
@@ -383,3 +391,30 @@ def test_validate_stage_off_switch(tmp_path):
     pl, ctx = _ctx(tmp_path, validate_stars=False)
     pl._validate(ctx, None, None, None, None)
     assert ctx.record["validation"] == {"skipped": "validate_stars=False"}
+
+
+def test_validate_stage_exposure_side_opt_in_without_exposures(tmp_path):
+    from astropy.table import Table
+
+    pl, ctx = _ctx(tmp_path, psf_from_frames=True, validate_exposures=True)
+    mosaic, xy = _star_field(2.0)
+    ctx.psf_stars = Table({"xcentroid": xy[:, 0], "ycentroid": xy[:, 1]})
+    ctx.psf_star_image = mosaic.sci
+    kernel = gaussian_image((61, 61), 30, 30, 2.0)
+    pl._validate(ctx, mosaic.sci, _wcs((110, 110), NATIVE_DEG / 2).to_header(), np.sqrt(mosaic.var), kernel)
+    block = ctx.record["validation"]
+    reason = {"skipped": "no calibrated exposures available"}
+    assert block["aliasing"]["summary"]["exposures"] == reason
+    assert block["native_vs_drizzled"] == reason
+    assert block["pixels_per_fwhm"]["native"] == reason
+
+
+def test_native_pixels_per_fwhm_from_models():
+    from autoreduce.validation import star_validation
+
+    sigma = 1.3 / 2.3548
+    out = star_validation.native_pixels_per_fwhm({"a_1": GaussModel(sigma), "b_1": GaussModel(sigma)}, 0.13)
+    assert out["source"] == "frame_epsf"
+    assert set(out["per_image"]) == {"a_1", "b_1"}
+    # Pixel-integrated: the native FWHM includes the pixel response.
+    assert out["pixels_per_fwhm"] == pytest.approx(2.3548 * np.sqrt(sigma ** 2 + 1 / 12), rel=0.12)

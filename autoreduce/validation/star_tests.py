@@ -35,6 +35,12 @@ photutils-style model evaluated at the star's position) and
 routes and a caller-supplied external PSF (for example the STScI library
 PSFs) run through identical fitting code.
 
+**Known weakness of a library route (2026-12-13 control):** the frame
+ePSF route is currently weak — about 105% core RMS / peak on WFC3/IR
+exposures and a 6-8% fractional residual on ACS, against 1.1-1.8% for the
+STScI focus-matched library PSF — so exposure-side numbers built on it
+mostly measure that route. Tracked in data-reduction phase 6.
+
 Only numpy, scipy and astropy are used here (rule R2: no modelling-stack
 imports). Pipeline orchestration lives in :mod:`.star_validation`.
 """
@@ -446,7 +452,14 @@ def pixels_per_fwhm(psf: np.ndarray, pixel_scale: float, native_scale: Optional[
     checkerboard).
 
     ``psf`` is a kernel sampled at ``pixel_scale`` arcsec/pixel (the mosaic
-    kernel, or a native kernel with ``pixel_scale = native_scale``). The FWHM
+    kernel, or a native kernel with ``pixel_scale = native_scale``).
+
+    The two differ: drizzling broadens the PSF (the drop size and output
+    grid convolve it), more so at coarser output scales and larger pixfrac.
+    The handoff's 1.31 (F160W) and 1.65 (F814W) are native values; measured
+    on the drizzled kernels the same data give 1.36-1.72 (F160W, 0.065"-0.13")
+    and 1.80 (F814W, 0.05"). The pipeline records both, labelled
+    (``validation.pixels_per_fwhm.drizzled_kernel`` / ``.native``). The FWHM
     is the elliptical-Moffat geometric-mean FWHM (the ePSF build diagnostic);
     the second-moment FWHM is recorded alongside.
     """

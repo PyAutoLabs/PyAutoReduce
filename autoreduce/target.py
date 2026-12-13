@@ -126,6 +126,11 @@ class TargetSpec:
     # On by default; a failure is recorded and never fails the reduction.
     # False skips them (the skip is recorded).
     validate_stars: bool = True
+    # The exposure side of the star tests (per-chip frame ePSF builds, the
+    # exposure aliasing fits, native-vs-drizzled ratio): opt-in, because the
+    # frame ePSF builds cost ~90-130 s for 8 ACS chips. Off, those entries
+    # record skipped "validate_exposures=False"; the mosaic-side tests run.
+    validate_exposures: bool = False
 
     # Alignment: residual (pixels) above which TweakReg refinement triggers.
     alignment_tolerance_pix: float = 0.1

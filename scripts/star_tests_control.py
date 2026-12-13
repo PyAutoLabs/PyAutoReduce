@@ -24,8 +24,16 @@ F814W (``Science/complete/reduce_hst_f814w``, T6 and T7):
   own validate stage (frame ePSF native, route A kernel, route A rebuilt per
   half) on 4a's list, timed.
 
+**Needs data that is not public:** the two science projects (their cached
+exposures and drizzles, STScI PSF products, result tables and helper
+scripts ``stdpsf_drizzled.py`` / ``stdpbf_focus.py``). Point the script at
+them with ``--f160w-project`` / ``--f814w-project`` or the environment
+variables ``AUTOREDUCE_F160W_PROJECT`` / ``AUTOREDUCE_F814W_PROJECT``. The
+helpers locate their own cache (exposures, drizzles) from their settings.
+
 Reads only; writes to --out:
-    python scripts/star_tests_control.py --out <dir> [--part f160w f814w] [--lenses ...]
+    python scripts/star_tests_control.py --out <dir> --f160w-project <dir> --f814w-project <dir>
+        [--part f160w f814w] [--lenses ...]
 
 Outputs: control.json (all rows and summaries), control.md (tables).
 """
@@ -45,9 +53,12 @@ import numpy as np
 
 warnings.filterwarnings("ignore")
 
-HOME = Path.home()
-F160W = HOME / "Science/Science/development/reduce_hst_f160w"
-F814W = HOME / "Science/Science/complete/reduce_hst_f814w"
+import os
+
+# Set from --f160w-project / --f814w-project (or the environment) in main().
+F160W = None
+F814W = None
+PROJECT_ENV = {"f160w": "AUTOREDUCE_F160W_PROJECT", "f814w": "AUTOREDUCE_F814W_PROJECT"}
 LENSES = ["slacs0946+1006", "slacs1430+4105", "slacs0252+0039"]
 VARIANTS = {"default": (0.065, 0.8), "scale080": (0.08, 0.8), "scale100pf1": (0.10, 1.0),
             "scale130pf1": (0.13, 1.0)}
@@ -187,7 +198,7 @@ def f160w(args, out):
             if variant == "default":
                 # Library native route: frame ePSF per exposure (exposure side only).
                 try:
-                    psfs, frec = sv.frame_models(flts, radec, spec, adapter)
+                    psfs, frec, _models = sv.frame_models(flts, radec, spec, adapter)
                     library[key]["frame_epsf"] = frec
                     if psfs:
                         run(st.kernel_psf(lens_k), "library_frame_epsf_native", native=st.per_image_psf(psfs))
@@ -305,7 +316,8 @@ def f814w(args, out):
         block = sv.run_star_tests(sci=sci, header=header, noise=noise, psf_full=routea, stars=stars4a,
                                   star_image=sci, exposures=flcs, spec=spec, adapter=adapter,
                                   out_dir=out / "validation" / lens,
-                                  drizzle_record=red["drizzle"], star_selection=sel)
+                                  drizzle_record=red["drizzle"], star_selection=sel,
+                                  validate_exposures=True)
         lr["library_validate_block"] = {k: (v if k != "aliasing" else {"summary": v.get("summary")})
                                         for k, v in block.items()
                                         if k not in ("stars_used",)}
@@ -399,7 +411,24 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--part", nargs="+", default=["f160w", "f814w"])
     ap.add_argument("--lenses", nargs="+", default=LENSES)
+    ap.add_argument("--f160w-project", type=Path, default=None,
+                    help=f"F160W science project root (else ${PROJECT_ENV['f160w']})")
+    ap.add_argument("--f814w-project", type=Path, default=None,
+                    help=f"F814W science project root (else ${PROJECT_ENV['f814w']})")
     args = ap.parse_args()
+    global F160W, F814W
+    for part in args.part:
+        given = getattr(args, f"{part}_project") or os.environ.get(PROJECT_ENV[part])
+        if not given:
+            ap.error(f"--part {part} needs the {part.upper()} science project: pass "
+                     f"--{part}-project <dir> or set ${PROJECT_ENV[part]} (the data is not public)")
+        root = Path(given).expanduser()
+        if not (root / "scripts").is_dir():
+            ap.error(f"{root} does not look like the {part.upper()} project (no scripts/ directory)")
+        if part == "f160w":
+            F160W = root
+        else:
+            F814W = root
     args.out.mkdir(parents=True, exist_ok=True)
     path = args.out / "control.json"
     res = json.loads(path.read_text()) if path.exists() else {}

@@ -695,6 +695,7 @@ def _validate(ctx: _StageContext, sci, header, noise, psf_full) -> None:
             out_dir=ctx.out_dir,
             drizzle_record=ctx.record.get("drizzle"),
             star_selection=selection,
+            validate_exposures=ctx.spec.validate_exposures,
         )
     except Exception as err:  # noqa: BLE001 - validation never fails the reduction
         ctx.record["validation"] = {

@@ -119,6 +119,14 @@ class TargetSpec:
     # the stars either way.
     psf_star_pass: str = "auto"
 
+    # Star tests after the PSF stage (PyAutoReduce#108, bar 1): pixels per
+    # PSF FWHM, held-out-star chi-squared, the exposure-against-drizzle
+    # aliasing test and the native/drizzled residual ratio, written to
+    # reduction.json["validation"] with stamps under <output>/validation/.
+    # On by default; a failure is recorded and never fails the reduction.
+    # False skips them (the skip is recorded).
+    validate_stars: bool = True
+
     # Alignment: residual (pixels) above which TweakReg refinement triggers.
     alignment_tolerance_pix: float = 0.1
 

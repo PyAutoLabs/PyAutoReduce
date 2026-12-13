@@ -1,0 +1,385 @@
+"""
+Star tests (PyAutoReduce#108): synthetic fields with known answers.
+
+Stars are pixel-integrated circular Gaussians (exact at any sub-pixel
+position). Exposures are dithered native frames; the mosaic is an exact
+square-kernel drizzle (pixfrac 1, axis-aligned, separable overlap weights)
+onto a finer grid, so undersampling and the drizzle's resampling are real.
+No network, no photutils, no heavy stack.
+"""
+
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from scipy.special import erf
+
+from autoreduce.validation import star_tests as st
+
+NATIVE_DEG = 0.1 / 3600.0  # 0.1" native pixels
+CRVAL = (150.0, 2.0)
+
+
+# ---------------------------------------------------------------------------
+# Synthetic field helpers
+
+
+def _pix_integral(c, centre, sigma):
+    a = (c - 0.5 - centre) / (np.sqrt(2) * sigma)
+    b = (c + 0.5 - centre) / (np.sqrt(2) * sigma)
+    return 0.5 * (erf(b) - erf(a))
+
+
+def gaussian_image(shape, x0, y0, sigma, flux=1.0):
+    """Pixel-integrated Gaussian, pixel centres at integers."""
+    ys, xs = np.arange(shape[0]), np.arange(shape[1])
+    return flux * np.outer(_pix_integral(ys, y0, sigma), _pix_integral(xs, x0, sigma))
+
+
+class GaussModel:
+    """A photutils-style model: evaluate(x, y, flux, x_0, y_0)."""
+
+    def __init__(self, sigma):
+        self.sigma = sigma
+
+    def evaluate(self, x, y, flux, x_0, y_0):
+        return flux * _pix_integral(x, x_0, self.sigma) * _pix_integral(y, y_0, self.sigma)
+
+
+def _wcs(crpix, cdelt):
+    from astropy.wcs import WCS
+
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crval = list(CRVAL)
+    w.wcs.crpix = [crpix[0] + 1, crpix[1] + 1]
+    w.wcs.cdelt = [-cdelt, cdelt]
+    return w
+
+
+def _overlap(n_out, scale, n_in, offset):
+    """W[j, i]: length of input pixel i (native u = i + offset +- 0.5) inside output pixel j (u = j s +- s/2)."""
+    j = np.arange(n_out)[:, None]
+    i = np.arange(n_in)[None, :]
+    lo = np.maximum((j - 0.5) * scale, i + offset - 0.5)
+    hi = np.minimum((j + 0.5) * scale, i + offset + 0.5)
+    return np.clip(hi - lo, 0, None)
+
+
+U0 = 32.0  # tangent point in native-frame units
+
+
+def make_field(sigma, star_uv, flux=2e4, sky_sigma=1.0, n_nat=64, scale=0.5, seed=1,
+               offsets=((0.0, 0.0), (0.5, 0.0), (0.0, 0.5), (0.5, 0.5))):
+    """Dithered exposures + exact drizzle. Star positions ``star_uv`` in native-frame units."""
+    rng = np.random.default_rng(seed)
+    exposures, num, den, vnum = [], 0.0, 0.0, 0.0
+    n_out = int(round(n_nat / scale))
+    for k, (ox, oy) in enumerate(offsets):
+        img = np.zeros((n_nat, n_nat))
+        for (u, v) in star_uv:
+            img += gaussian_image(img.shape, u - ox, v - oy, sigma, flux)
+        var = sky_sigma ** 2 + np.clip(img, 0, None) / 50.0  # gain-like Poisson term
+        noisy = img + rng.normal(size=img.shape) * np.sqrt(var)
+        wcs = _wcs((U0 - ox, U0 - oy), NATIVE_DEG)
+        exposures.append(st.Image(name=f"exp{k}_1", sci=noisy, var=var, bad=np.zeros(img.shape, bool),
+                                  wcs=wcs))
+        wy, wx = _overlap(n_out, scale, n_nat, oy), _overlap(n_out, scale, n_nat, ox)
+        num = num + wy @ noisy @ wx.T
+        vnum = vnum + wy ** 2 @ var @ (wx ** 2).T
+        den = den + wy @ np.ones_like(noisy) @ wx.T
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sci = num / den
+        mvar = vnum / den ** 2
+    # Mosaic values are per native-pixel area: scale flux density to output pixels.
+    sci, mvar = sci * scale ** 2, mvar * scale ** 4
+    mos_wcs = _wcs((U0 / scale, U0 / scale), NATIVE_DEG * scale)
+    mosaic = st.Image(name="drizzle", sci=sci, var=mvar, bad=~np.isfinite(sci) | ~(den > 0), wcs=mos_wcs)
+    return exposures, mosaic, offsets
+
+
+def drizzled_kernel(sigma, offsets, scale=0.5, n_nat=64, half=12):
+    """The PSF drizzled exactly like the stars, at an output pixel centre (the 'lens' kernel)."""
+    n_out = int(round(n_nat / scale))
+    jc = n_out // 2
+    u = jc * scale
+    num, den = 0.0, 0.0
+    for (ox, oy) in offsets:
+        img = gaussian_image((n_nat, n_nat), u - ox, u - oy, sigma)
+        wy, wx = _overlap(n_out, scale, n_nat, oy), _overlap(n_out, scale, n_nat, ox)
+        num = num + wy @ img @ wx.T
+        den = den + wy @ np.ones_like(img) @ wx.T
+    k = (num / den)[jc - half: jc + half + 1, jc - half: jc + half + 1]
+    return k / k.sum()
+
+
+def radec_of(star_uv):
+    w = _wcs((U0, U0), NATIVE_DEG)
+    return np.asarray(w.all_pix2world(np.asarray(star_uv, float), 0))
+
+
+STARS = [(12.3, 14.7), (40.6, 12.2), (20.15, 45.4), (47.8, 41.9), (31.45, 26.05), (14.9, 30.35)]
+
+
+# ---------------------------------------------------------------------------
+# fit_star
+
+
+@pytest.mark.parametrize("shift", [(0.0, 0.0), (0.3, -0.2), (-0.45, 0.41)])
+def test_fit_star_recovers_known_subpixel_shift_and_flux(shift):
+    sigma, half = 1.0, 10
+    x0, y0 = half + shift[0], half + shift[1]
+    data = gaussian_image((21, 21), x0, y0, sigma, flux=1000.0) + 3.0
+    model = GaussModel(sigma)
+    stamp = SimpleNamespace(grid=np.meshgrid(np.arange(21.0), np.arange(21.0)))
+
+    def render(dx, dy):
+        xx, yy = stamp.grid
+        return model.evaluate(xx, yy, 1.0, half + dx, half + dy)
+
+    fit = st.fit_star(data, np.ones_like(data), render, centre=(half, half), r_fit=8)
+    assert fit["dx"] == pytest.approx(shift[0], abs=1e-4)
+    assert fit["dy"] == pytest.approx(shift[1], abs=1e-4)
+    assert fit["flux"] == pytest.approx(1000.0, rel=1e-4)
+    assert fit["bkg"] == pytest.approx(3.0, abs=1e-3)
+    assert fit["core_rms_frac"] < 1e-5
+
+
+def test_fit_star_core_rms_of_a_known_residual():
+    """A known core defect reads back as its RMS fraction of the peak."""
+    sigma, half = 1.5, 10
+    data = gaussian_image((21, 21), half, half, sigma, flux=1000.0)
+    defect = np.zeros_like(data)
+    defect[half, half] = 0.05 * data.max()
+    xx, yy = np.meshgrid(np.arange(21.0), np.arange(21.0))
+    fit = st.fit_star(data + defect, np.ones_like(data),
+                      lambda dx, dy: GaussModel(sigma).evaluate(xx, yy, 1.0, half, half),
+                      centre=(half, half), r_fit=8, free_shift=False, background=False)
+    n_core = int((np.hypot(xx - half, yy - half) <= 2).sum())
+    # The flux absorbs a little of the defect; the residual stays ~ defect / sqrt(n_core).
+    assert fit["core_rms_frac"] == pytest.approx(0.05 / np.sqrt(n_core), rel=0.25)
+
+
+def test_fit_star_rejects_holed_core():
+    data = gaussian_image((21, 21), 10, 10, 1.0, 1000.0)
+    bad = np.zeros(data.shape, bool)
+    bad[10, 11] = True
+    xx, yy = np.meshgrid(np.arange(21.0), np.arange(21.0))
+    assert st.fit_star(data, np.ones_like(data), lambda dx, dy: GaussModel(1.0).evaluate(xx, yy, 1, 10 + dx, 10 + dy),
+                       centre=(10, 10), bad=bad, r_fit=8) is None
+
+
+def test_kernel_psf_places_kernel_at_subpixel_position():
+    sigma = 2.0
+    k = gaussian_image((41, 41), 20, 20, sigma)
+    psf = st.kernel_psf(k)
+    img = st.Image(name="m", sci=np.zeros((50, 50)), var=np.ones((50, 50)), bad=np.zeros((50, 50), bool))
+    stamp = img.stamp(25.3, 24.6, 8)
+    out = psf(stamp, 25.3, 24.6, 0.1, -0.2)
+    truth = gaussian_image((17, 17), 25.4 - stamp.ix + 8, 24.4 - stamp.iy + 8, sigma)
+    assert np.abs(out - truth).max() < 2e-3 * truth.max()
+
+
+# ---------------------------------------------------------------------------
+# pixels per FWHM
+
+
+def test_pixels_per_fwhm_in_native_pixels():
+    # Gaussian sigma 1.1 kernel px at 0.05"/px; native 0.1": FWHM ~ 2.59 kernel px = 1.30 native px.
+    k = gaussian_image((31, 31), 15, 15, 1.1)
+    out = st.pixels_per_fwhm(k, pixel_scale=0.05, native_scale=0.1)
+    expected = 2.3548 * np.sqrt(1.1 ** 2 + 1 / 12) * 0.05 / 0.1
+    assert out["pixels_per_fwhm"] == pytest.approx(expected, rel=0.08)
+    assert out["native_pixel_scale"] == 0.1
+
+
+# ---------------------------------------------------------------------------
+# (a) aliasing
+
+
+# Irregular sub-pixel dithers drizzled at the native scale with pixfrac 1 (the
+# F160W 0.13" pf1.0 variant): every output pixel has the same overlap pattern,
+# so the drizzle is shift-invariant and only sampling can make it alias.
+IRREGULAR = ((0.0, 0.0), (0.13, 0.41), (0.62, 0.08), (0.37, 0.71))
+
+
+def _aliasing(sigma, seed=3):
+    exposures, mosaic, offsets = make_field(sigma, STARS, seed=seed, scale=1.0, offsets=IRREGULAR)
+    kernel = drizzled_kernel(sigma, offsets, scale=1.0)
+    return st.aliasing_test(exposures, mosaic, radec_of(STARS), st.model_psf(GaussModel(sigma)),
+                            st.kernel_psf(kernel), native_scale=0.1, mosaic_scale=0.1,
+                            exposure_margin=2)
+
+
+def test_aliasing_undersampled_drizzle_core_worse_than_exposures():
+    sigma = 1.3 / 2.3548  # 1.3 native pixels per FWHM, like WFC3/IR F160W
+    res = _aliasing(sigma)
+    s = res["summary"]
+    assert s["exposures"]["n_stars"] == len(STARS)
+    assert s["drizzle"]["n_stars"] == len(STARS)
+    assert s["drizzle"]["core_rms_frac"] > 3 * s["exposures"]["core_rms_frac"]
+    assert s["drizzle"]["core_rms_frac"] > 0.01
+    assert s["exposures"]["chi2_nu"] < 2.0
+
+
+def test_aliasing_well_sampled_drizzle_is_clean():
+    sigma = 3.0 / 2.3548  # 3 native pixels per FWHM
+    res = _aliasing(sigma)
+    s = res["summary"]
+    assert s["drizzle"]["core_rms_frac"] < 1.5 * s["exposures"]["core_rms_frac"]
+    assert s["drizzle"]["core_rms_frac"] < 0.005
+
+
+def test_aliasing_without_exposures_records_skip():
+    sigma = 2.0
+    _exp, mosaic, offsets = make_field(sigma, STARS)
+    res = st.aliasing_test(None, mosaic, radec_of(STARS), None, st.kernel_psf(drizzled_kernel(sigma, offsets)),
+                           native_scale=0.1, mosaic_scale=0.05)
+    assert res["summary"]["exposures"] == {"skipped": "no calibrated exposures"}
+    assert res["summary"]["drizzle"]["n_stars"] == len(STARS)
+    assert any(k.startswith("aliasing/drizzle/") for k in res["stamps"])
+
+
+# ---------------------------------------------------------------------------
+# (b) held-out chi-squared
+
+
+def _star_field(sigma, n=24, seed=5, size=220, flux_range=(3e3, 3e4)):
+    rng = np.random.default_rng(seed)
+    xy, img = [], np.zeros((size, size))
+    while len(xy) < n:
+        p = rng.uniform(15, size - 15, 2)
+        if all(np.hypot(*(p - q)) > 20 for q in xy):
+            xy.append(p)
+    for (x, y) in xy:
+        img += gaussian_image(img.shape, x, y, sigma, rng.uniform(*flux_range))
+    var = 4.0 + img / 10.0
+    sci = img + rng.normal(size=img.shape) * np.sqrt(var)
+    return st.Image(name="drizzle", sci=sci, var=var, bad=np.zeros(img.shape, bool)), np.asarray(xy)
+
+
+def test_heldout_chi2_true_psf_near_one_wrong_psf_above():
+    sigma = 1.8
+    mosaic, xy = _star_field(sigma)
+    true_k = gaussian_image((41, 41), 20, 20, sigma)
+    wrong_k = gaussian_image((41, 41), 20, 20, 1.25 * sigma)
+    seen = []
+
+    def build_true(idx):
+        seen.append(set(idx.tolist()))
+        return st.kernel_psf(true_k)
+
+    good = st.heldout_chi2(mosaic, xy, build_true)
+    bad = st.heldout_chi2(mosaic, xy, lambda idx: st.kernel_psf(wrong_k))
+    assert good["summary"]["n_scored"] == len(xy) // 2
+    assert good["summary"]["chi2_nu"]["median"] == pytest.approx(1.0, abs=0.2)
+    assert bad["summary"]["chi2_nu"]["median"] > 2.0
+    assert bad["summary"]["chi2_nu_bright_half"]["median"] > good["summary"]["chi2_nu_bright_half"]["median"]
+    # The build half never contains a held-out star.
+    idx_a, idx_b = st.heldout_split(xy[:, 0])
+    assert seen[0] == set(idx_a.tolist()) and not seen[0] & set(idx_b.tolist())
+
+
+def test_heldout_split_alternates_in_x():
+    a, b = st.heldout_split([5.0, 1.0, 3.0, 2.0, 4.0])
+    assert a.tolist() == [1, 2, 0] and b.tolist() == [3, 4]
+
+
+# ---------------------------------------------------------------------------
+# (c) native vs drizzled
+
+
+def test_native_vs_drizzled_ratio_true_psf_below_one_wrong_drizzled_psf_above():
+    # Well-sampled field on the shift-invariant native-scale drizzle: the true
+    # PSF leaves only noise, which the drizzle averages down (ratio < 1); a
+    # drizzled kernel 20% too broad leaves model error (ratio >> 1).
+    sigma = 1.6
+    exposures, mosaic, offsets = make_field(sigma, STARS, flux=5e4, scale=1.0, offsets=IRREGULAR)
+    radec = radec_of(STARS)
+    native = st.model_psf(GaussModel(sigma))
+    good = st.native_vs_drizzled_ratio(exposures, mosaic, radec, native,
+                                       st.kernel_psf(drizzled_kernel(sigma, offsets, scale=1.0)))
+    wrong = st.native_vs_drizzled_ratio(exposures, mosaic, radec, native,
+                                        st.kernel_psf(drizzled_kernel(1.2 * sigma, offsets, scale=1.0)))
+    assert good["summary"]["n_stars"] == len(STARS)
+    assert good["summary"]["median_ratio_drizzled_over_native"] < 1.0
+    assert wrong["summary"]["median_ratio_drizzled_over_native"] > 1.0
+    assert all(r["n_exposures"] == 4 for r in good["rows"])
+
+
+def test_save_stamps_roundtrip(tmp_path):
+    sigma = 2.0
+    _exp, mosaic, offsets = make_field(sigma, STARS)
+    res = st.aliasing_test(None, mosaic, radec_of(STARS), None, st.kernel_psf(drizzled_kernel(sigma, offsets)),
+                           native_scale=0.1, mosaic_scale=0.05)
+    n = st.save_stamps(tmp_path / "s.npz", res)
+    z = np.load(tmp_path / "s.npz")
+    assert n == len(STARS) and len(z.files) == 3 * n
+    assert "stamps" not in st.strip_stamps(res)
+
+
+# ---------------------------------------------------------------------------
+# Pipeline stage
+
+
+def _ctx(tmp_path, **spec_kw):
+    from autoreduce import instruments
+    from autoreduce import pipeline as pl
+    from autoreduce.target import TargetSpec
+
+    spec = TargetSpec(name="synthetic", ra=CRVAL[0], dec=CRVAL[1], final_scale=0.05, **spec_kw)
+    ctx = pl._StageContext(spec=spec, adapter=instruments.get("acs_wfc"), cache=None,
+                           out_dir=tmp_path, work_dir=tmp_path)
+    ctx.record["drizzle"] = {"drizzle_kwargs": {"final_bits": 336}}
+    return pl, ctx
+
+
+def test_validate_stage_writes_block(tmp_path, monkeypatch):
+    from astropy.table import Table
+
+    from autoreduce.validation import star_validation
+
+    pl, ctx = _ctx(tmp_path, psf_from_frames=True)  # shipped kernel scores held-out (no photutils rebuild)
+    sigma = 2.0
+    mosaic, xy = _star_field(sigma)
+    header = _wcs((110, 110), NATIVE_DEG / 2).to_header()
+    ctx.psf_stars = Table({"xcentroid": xy[:, 0], "ycentroid": xy[:, 1]})
+    ctx.psf_star_image = mosaic.sci
+    ctx.psf_star_selection = {"reference": "gaia"}
+    kernel = gaussian_image((61, 61), 30, 30, sigma)
+    kernel /= kernel.sum()
+    pl._validate(ctx, mosaic.sci, header, np.sqrt(mosaic.var), kernel)
+    block = ctx.record["validation"]
+    assert set(block) >= {"pixels_per_fwhm", "heldout_chi2", "aliasing", "native_vs_drizzled", "stars_used"}
+    assert len(block["stars_used"]) == len(xy)
+    assert block["star_reference"] == "gaia"
+    assert block["heldout_chi2"]["summary"]["held_out"] is False
+    assert block["heldout_chi2"]["summary"]["chi2_nu"]["median"] == pytest.approx(1.0, abs=0.25)
+    assert block["aliasing"]["summary"]["exposures"] == {"skipped": "no calibrated exposures available"}
+    assert block["native_vs_drizzled"] == {"skipped": "no calibrated exposures available"}
+    assert (tmp_path / star_validation.STAMPS_FILE).exists()
+    assert block["stamps_file"] == star_validation.STAMPS_FILE
+    import json
+
+    json.dumps(block)  # reduction.json-serialisable
+
+
+def test_validate_stage_records_failure_and_never_raises(tmp_path, monkeypatch):
+    from autoreduce.validation import star_validation
+
+    pl, ctx = _ctx(tmp_path)
+    ctx.psf_stars = []
+
+    def boom(**kw):
+        raise RuntimeError("synthetic failure")
+
+    monkeypatch.setattr(star_validation, "run_star_tests", boom)
+    pl._validate(ctx, np.zeros((10, 10)), None, np.ones((10, 10)), np.ones((5, 5)))
+    assert ctx.record["validation"]["error"] == "RuntimeError: synthetic failure"
+    assert "traceback" in ctx.record["validation"]
+
+
+def test_validate_stage_off_switch(tmp_path):
+    pl, ctx = _ctx(tmp_path, validate_stars=False)
+    pl._validate(ctx, None, None, None, None)
+    assert ctx.record["validation"] == {"skipped": "validate_stars=False"}

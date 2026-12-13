@@ -60,6 +60,11 @@ class _StageContext:
     # Ground-based extras (KOA path): calibration/PSF-star frame paths and
     # the prepared PSF-star products the psf stage consumes.
     ground: Dict = field(default_factory=dict)
+    # Route A's star list and the image it was selected on (the PSF stage
+    # sets them; the validate stage's star tests reuse them).
+    psf_stars: object = None
+    psf_star_image: object = None
+    psf_star_selection: Dict = field(default_factory=dict)
 
     def __post_init__(self):
         # Every stage reads a concrete output scale; reduce_target has
@@ -621,9 +626,86 @@ def _star_pass_image(ctx: _StageContext, sci, header):
     return sci, header, {"star_source_pass": "science", "star_source_reason": reason}
 
 
-def _psf(ctx: _StageContext, sci, header, noise=None):
+def _select_psf_stars(ctx: _StageContext, star_sci, star_header):
+    """Route A's star list on the star-pass mosaic: ``(stars, star_selection record)``."""
     from astropy.io import fits
     from astropy.wcs import WCS
+
+    spec, adapter = ctx.spec, ctx.adapter
+    target_xy = WCS(star_header).world_to_pixel_values(spec.ra, spec.dec)
+    selection = stars_mod.StarSelection()
+    max_single_exptime = adapter.max_single_exposure_seconds(
+        [fits.getheader(p) for p in ctx.exposures]
+    )
+    peak_max = (
+        selection.saturation_fraction * adapter.saturation_dn / max_single_exptime
+        if max_single_exptime
+        else None
+    )
+    # Star identity (PyAutoReduce#97, #108): Gaia DR3 cached next to the
+    # dataset, else a stellar locus anchored on the adapter's expected PSF
+    # FWHM; up-the-ramp detectors judge saturation from the exposures' DQ.
+    stars, star_selection = star_identity_mod.select_stars(
+        star_sci,
+        WCS(star_header),
+        selection,
+        target_xy=(float(target_xy[0]), float(target_xy[1])),
+        adapter=adapter,
+        pixel_scale=spec.final_scale,
+        peak_max=peak_max,
+        min_stars=epsf_mod.MIN_STARS,
+        exposures=ctx.exposures,
+        cache_dir=_star_identity_cache_dir(ctx),
+        epoch=star_identity_mod.epoch_from_header(star_header),
+    )
+    return stars, star_selection
+
+
+def _validate(ctx: _StageContext, sci, header, noise, psf_full) -> None:
+    """
+    The star tests (PyAutoReduce#108): ``reduction.json["validation"]``.
+    Never fails the reduction — an error is recorded in the block instead.
+    """
+    import time
+    import traceback
+
+    if not ctx.spec.validate_stars:
+        ctx.record["validation"] = {"skipped": "validate_stars=False"}
+        return
+    t0 = time.time()
+    try:
+        from .validation import star_validation
+
+        stars, star_image, selection = ctx.psf_stars, ctx.psf_star_image, ctx.psf_star_selection
+        if stars is None and ctx.adapter.observatory != "keck":
+            # The PSF route selected no stars (frames-combined): select them
+            # the route-A way for the tests.
+            star_image, star_header, _ = _star_pass_image(ctx, sci, header)
+            stars, selection = _select_psf_stars(ctx, star_image, star_header)
+        ctx.record["validation"] = star_validation.run_star_tests(
+            sci=sci,
+            header=header,
+            noise=noise,
+            psf_full=psf_full,
+            stars=stars,
+            star_image=star_image if star_image is not None else sci,
+            exposures=list(ctx.exposures or ()),
+            spec=ctx.spec,
+            adapter=ctx.adapter,
+            out_dir=ctx.out_dir,
+            drizzle_record=ctx.record.get("drizzle"),
+            star_selection=selection,
+        )
+    except Exception as err:  # noqa: BLE001 - validation never fails the reduction
+        ctx.record["validation"] = {
+            "error": f"{type(err).__name__}: {err}",
+            "traceback": traceback.format_exc(limit=5),
+            "timing_s": {"total": round(time.time() - t0, 2)},
+        }
+
+
+def _psf(ctx: _StageContext, sci, header, noise=None):
+    from astropy.io import fits
 
     spec, adapter = ctx.spec, ctx.adapter
     if adapter.observatory == "keck":
@@ -662,32 +744,8 @@ def _psf(ctx: _StageContext, sci, header, noise=None):
         ctx.record["psf"] = diag
         return psf, psf_full
     star_sci, star_header, star_pass_prov = _star_pass_image(ctx, sci, header)
-    target_xy = WCS(star_header).world_to_pixel_values(spec.ra, spec.dec)
-    selection = stars_mod.StarSelection()
-    max_single_exptime = adapter.max_single_exposure_seconds(
-        [fits.getheader(p) for p in ctx.exposures]
-    )
-    peak_max = (
-        selection.saturation_fraction * adapter.saturation_dn / max_single_exptime
-        if max_single_exptime
-        else None
-    )
-    # Star identity (PyAutoReduce#97, #108): Gaia DR3 cached next to the
-    # dataset, else a stellar locus anchored on the adapter's expected PSF
-    # FWHM; up-the-ramp detectors judge saturation from the exposures' DQ.
-    stars, star_selection = star_identity_mod.select_stars(
-        star_sci,
-        WCS(star_header),
-        selection,
-        target_xy=(float(target_xy[0]), float(target_xy[1])),
-        adapter=adapter,
-        pixel_scale=spec.final_scale,
-        peak_max=peak_max,
-        min_stars=epsf_mod.MIN_STARS,
-        exposures=ctx.exposures,
-        cache_dir=_star_identity_cache_dir(ctx),
-        epoch=star_identity_mod.epoch_from_header(star_header),
-    )
+    stars, star_selection = _select_psf_stars(ctx, star_sci, star_header)
+    ctx.psf_stars, ctx.psf_star_image, ctx.psf_star_selection = stars, star_sci, star_selection
     if star_selection.get("guard") == "refused":
         raise epsf_mod.InsufficientStarsError(
             f"{star_selection.get('n_selected', 0)} stars on the stellar locus "
@@ -1036,6 +1094,7 @@ def reduce_target(
         _record_exposure_state(ctx, header)
     noise = _noise(ctx, sci, wht, exptime, header)
     psf, psf_full = _psf(ctx, sci, header, noise)
+    _validate(ctx, sci, header, noise, psf_full)
     _package(ctx, sci, header, wht, noise, psf, psf_full)
     _package_frames(ctx)
     provenance_mod.write_reduction_json(out_dir, ctx.record)

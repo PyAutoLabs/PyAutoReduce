@@ -132,6 +132,11 @@ class TargetSpec:
     # record skipped "validate_exposures=False"; the mosaic-side tests run.
     validate_exposures: bool = False
 
+    # The drizzle intermediates (full mosaic, weight map, masks, logs) are
+    # written to <output>/work/ and deleted once the reduction succeeds.
+    # True keeps them; reduction.md then lists what is there.
+    keep_work: bool = False
+
     # Alignment: residual (pixels) above which TweakReg refinement triggers.
     alignment_tolerance_pix: float = 0.1
 

@@ -1,10 +1,12 @@
 """
 The stage orchestrator: TargetSpec in, modeling-ready dataset out.
 
-    acquire -> align -> drizzle -> noise -> psf -> package
+    acquire -> align -> drizzle -> noise -> psf -> validate -> package -> report
 
 Each stage contributes to the provenance record; `reduction.json` is written
-alongside the data products. Heavy dependencies (astroquery, drizzlepac,
+alongside the data products, then `reduction.png` and `reduction.md` are made
+from it (autoreduce/report/). The drizzle intermediates in `work/` are deleted
+after a successful reduction unless `TargetSpec.keep_work` is set. Heavy dependencies (astroquery, drizzlepac,
 photutils) are imported inside stages so the package imports without them.
 """
 
@@ -65,6 +67,9 @@ class _StageContext:
     psf_stars: object = None
     psf_star_image: object = None
     psf_star_selection: Dict = field(default_factory=dict)
+    # The drizzle weight map cut to data.fits (the package stage sets it),
+    # drawn by the report's weight panel before work/ is deleted.
+    report_weight: object = None
 
     def __post_init__(self):
         # Every stage reads a concrete output scale; reduce_target has
@@ -832,6 +837,7 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     ctx.record["drizzle"]["weight_uniformity_cutout"] = check_weight_uniformity(
         wht_cut
     )
+    ctx.report_weight = wht_cut
     # ...and the cutout-wide statistic still averages the lens away: a stripe
     # of reduced-but-finite coverage through the deflector core moves neither
     # it nor the bad-pixel policy above (issue #65 leg 2). Recorded, not
@@ -960,11 +966,56 @@ def _record_exposure_state(ctx: _StageContext, header) -> None:
     ctx.record["acquire"]["exposure_facts"] = provenance_mod.exposure_facts(
         ctx.exposures
     )
+    # The chips' sky footprints, for the report's footprint panel (recorded,
+    # never raised: a footprint is a picture, not a product).
+    try:
+        ctx.record["acquire"]["exposure_footprints"] = provenance_mod.exposure_footprints(
+            ctx.exposures
+        )
+    except Exception as exc:  # noqa: BLE001
+        ctx.record["acquire"]["exposure_footprints_error"] = f"{type(exc).__name__}: {exc}"
     ctx.record["calibration"] = provenance_mod.calibration_state(
         ctx.exposures,
         mosaic_header=header,
         references_synced=ctx.record["acquire"].get("references_synced"),
     )
+
+
+def _report(ctx: _StageContext) -> None:
+    """
+    Write reduction.png and reduction.md (and the frames/ pair) from the
+    reduction.json just written. A failure is recorded in reduction.json
+    under ``report`` and never fails the reduction.
+    """
+    import time
+    import traceback
+
+    from .report import report as report_fn
+
+    t0 = time.time()
+    try:
+        written = report_fn(ctx.out_dir, weight=ctx.report_weight)
+        ctx.record["report"] = {
+            "files": sorted(Path(p).relative_to(ctx.out_dir).as_posix() for p in written.values()),
+            "seconds": round(time.time() - t0, 2),
+        }
+    except Exception as err:  # noqa: BLE001 - the report never fails the reduction
+        ctx.record["report"] = {
+            "error": f"{type(err).__name__}: {err}",
+            "traceback": traceback.format_exc(limit=8),
+        }
+
+
+def _clean_work(ctx: _StageContext) -> None:
+    """Delete ``work/`` after a successful reduction unless ``keep_work``."""
+    import shutil
+
+    if ctx.spec.keep_work:
+        return
+    work = Path(ctx.work_dir)
+    # Only the run's own work/ inside the dataset folder, never anything else.
+    if work.is_dir() and work.parent == Path(ctx.out_dir) and work.name == "work":
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def _evict(cache: cache_mod.ExposureCache, name: str, evict_when_done: bool) -> None:
@@ -1099,6 +1150,11 @@ def reduce_target(
     _package(ctx, sci, header, wht, noise, psf, psf_full)
     _package_frames(ctx)
     provenance_mod.write_reduction_json(out_dir, ctx.record)
+    # The human pair is made from the record just written; its outcome is
+    # then added to the record itself.
+    _report(ctx)
+    provenance_mod.write_reduction_json(out_dir, ctx.record)
+    _clean_work(ctx)
     _evict(ctx.cache, ctx.spec.name, evict_when_done)
 
     return ctx.record

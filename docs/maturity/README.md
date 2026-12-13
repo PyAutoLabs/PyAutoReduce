@@ -56,7 +56,7 @@ decision page in this folder. The unit tests check all of this.
 ### The reproduction block
 
 A `passed` bar records how the result was reproduced from PyAutoReduce `main`. All three fields are needed and
-none may be empty:
+none may be empty. The unit tests check their format, not the repositories:
 
 ```yaml
     bar1_stars:
@@ -67,13 +67,19 @@ none may be empty:
       note: Drizzled stars fit to 0.7% of the peak with library code.
       reproduction:
         script: scripts/hst_acs/mosaic.py
-        pyautoreduce_revision: <PyAutoReduce main commit>
+        pyautoreduce_revision: 0123456789abcdef0123456789abcdef01234567
         result: <link to the reproduced numbers>
 ```
 
-- `script`: the autoreduce_workspace script that reproduces the result.
-- `pyautoreduce_revision`: the PyAutoReduce `main` commit it ran on.
-- `result`: where the reproduced numbers are (an issue comment, a Cortex ledger entry or a results page).
+- `script`: the autoreduce_workspace script that reproduces the result, as a relative path with forward slashes
+  that starts `scripts/` and ends `.py`, with no `..` in it.
+- `pyautoreduce_revision`: the PyAutoReduce `main` commit it ran on, as the full 40-character lowercase SHA (not a
+  short SHA or a branch name).
+- `result`: where the reproduced numbers are (an issue comment, a Cortex ledger entry or a results page). Any
+  non-empty text.
+
+The checks are on the format only. They do not confirm that the script exists in autoreduce_workspace or that
+the commit is on PyAutoReduce `main`: the person ruling the bar checks that.
 
 ## Decision pages
 

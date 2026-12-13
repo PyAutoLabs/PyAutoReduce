@@ -22,7 +22,7 @@ DOCS_MATURITY = Path(__file__).resolve().parents[1] / "docs" / "maturity"
 
 REPRODUCTION = {
     "script": "scripts/hst_acs/mosaic.py",
-    "pyautoreduce_revision": "0123abcd",
+    "pyautoreduce_revision": "08f8a59" + "0" * 33,
     "result": "https://x/result",
 }
 
@@ -105,6 +105,17 @@ def test_dates_are_strings():
         (_record(_row(bar1=_passed(pyautoreduce_revision=None))),
          "reproduction.pyautoreduce_revision must be a non-empty string"),
         (_record(_row(bar1=_passed(result="  "))), "reproduction.result must be a non-empty string"),
+        # Finding 13 (#121): format checks on the script path and the revision.
+        (_record(_row(bar1=_passed(script="/home/x/scripts/hst_acs/mosaic.py"))), "not absolute"),
+        (_record(_row(bar1=_passed(script="Science/complete/project/private_control.py"))),
+         "starting 'scripts/'"),
+        (_record(_row(bar1=_passed(script="scripts/../../project/control.py"))), "'..' component"),
+        (_record(_row(bar1=_passed(script="scripts/hst_acs/mosaic.ipynb"))), "ending '.py'"),
+        (_record(_row(bar1=_passed(script="scripts\\hst_acs\\mosaic.py"))), "forward slashes"),
+        (_record(_row(bar1=_passed(pyautoreduce_revision="08f8a59"))), "40-character"),
+        (_record(_row(bar1=_passed(pyautoreduce_revision="08F8A59" + "0" * 33))), "40-character"),
+        (_record(_row(bar1=_passed(pyautoreduce_revision="experimental-branch-name-of-forty-chars!"))),
+         "40-character"),
     ],
 )
 def test_bad_records_rejected(record, fragment):

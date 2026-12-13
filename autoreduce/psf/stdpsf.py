@@ -9,7 +9,9 @@ focus levels). The route:
 
 1. **Library file.** WFC3/IR and WFC3/UVIS: ``STDPSF_<DET>_<FILTER>.fits``.
    ACS/WFC: the focus-diverse ``STDPBF_ACSWFC_<FILTER>_<SM3|SM4>.fits`` (the
-   epoch from the exposures' start date against Servicing Mission 4). Files
+   epoch decided per exposure from its EXPSTART against Servicing Mission 4;
+   every exposure must carry EXPSTART, and a stack spanning both epochs is
+   refused before any download or drizzle, :func:`check_single_epoch`). Files
    are looked up in the library directory (``AUTOREDUCE_STDPSF_DIR``, else
    ``<cache root>/stdpsf_lib``) and downloaded once from the HST1PASS
    library when absent. ``AUTOREDUCE_OFFLINE=1``, or a failed download, with
@@ -541,15 +543,61 @@ def blend_from_level(level: float, n_levels: int) -> Dict:
 # The route
 
 
-def _exposure_mjd(paths) -> Optional[float]:
+def exposure_epochs(adapter_key: str, paths) -> Optional[Dict[str, str]]:
+    """
+    The library epoch of each exposure (``{file name: "SM3" | "SM4"}``) for
+    ACS/WFC, ``None`` for the single-epoch detectors. The epoch belongs to the
+    observation, so it is read per exposure (PyAutoReduce#121, finding 5): an
+    exposure without a usable EXPSTART is an error naming it, never left out.
+    """
+    if adapter_key != "acs_wfc":
+        return None
     from astropy.io import fits
 
-    mjds = []
+    epochs: Dict[str, str] = {}
+    missing = []
     for p in paths:
-        h = fits.getheader(p)
-        if h.get("EXPSTART") is not None:
-            mjds.append(float(h["EXPSTART"]))
-    return float(np.median(mjds)) if mjds else None
+        name = Path(p).name
+        value = fits.getheader(p).get("EXPSTART")
+        try:
+            mjd = float(value)
+        except (TypeError, ValueError):
+            mjd = float("nan")
+        if not np.isfinite(mjd):
+            missing.append(name)
+            continue
+        epochs[name] = epoch_for(adapter_key, mjd)
+    if missing:
+        raise StdpsfLibraryError(
+            f"ACS/WFC library PSF needs EXPSTART on every exposure to pick SM3 or SM4; "
+            f"missing or unreadable on: {', '.join(missing)}"
+        )
+    return epochs
+
+
+def check_single_epoch(adapter_key: str, paths) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+    """
+    ``(epoch, per-exposure epochs)``. A stack spanning both ACS servicing
+    epochs is refused (one library grid cannot serve both detector eras; the
+    mixed-epoch build is not implemented): the reduction must be split by
+    epoch, or use ``psf_backend="epsf"``. Cheap (headers only), so the
+    pipeline calls it before the science drizzle, and :func:`build_stdpsf`
+    again before any library file is fetched.
+    """
+    epochs = exposure_epochs(adapter_key, paths)
+    if epochs is None:
+        return None, None
+    by_epoch: Dict[str, list] = {}
+    for name, epoch in epochs.items():
+        by_epoch.setdefault(epoch, []).append(name)
+    if len(by_epoch) > 1:
+        listing = "; ".join(f"{e}: {', '.join(sorted(n))}" for e, n in sorted(by_epoch.items()))
+        raise StdpsfLibraryError(
+            f"the ACS/WFC exposures span both servicing epochs ({listing}); one library PSF "
+            "grid cannot serve both. Split the reduction by epoch, or "
+            'choose psf_backend="epsf"'
+        )
+    return (next(iter(by_epoch)) if by_epoch else None), epochs
 
 
 def check_full_frame(exposures, n_chips: int) -> None:
@@ -839,9 +887,9 @@ def build_stdpsf(
         raise StdpsfLibraryError(f"no STScI library PSF for instrument {key!r}")
     det, n_chips, focus = DETECTORS[key]
     exposures = [Path(p) for p in exposures]
+    epoch, epoch_per_exposure = check_single_epoch(key, exposures)
     check_full_frame(exposures, n_chips)
     directory = library_dir(cache_root)
-    epoch = epoch_for(key, _exposure_mjd(exposures))
     lib_kind = "STDPBF" if focus else "STDPSF"
     lib_path, lib_record = obtain_library_file(
         library_file_name(key, spec.filter_name, lib_kind, epoch), directory, downloader)
@@ -849,6 +897,8 @@ def build_stdpsf(
     record: Dict = {"method": "stdpsf", "backend": "stdpsf", "library": {**lib_record, "kind": lib_kind,
                     "epoch": epoch, "grid": [library["nx_grid"], library["ny_grid"]],
                     "n_focus_levels": library["n_focus"], "oversampling": OVERSAMPLING}}
+    if epoch_per_exposure is not None:
+        record["epoch_per_exposure"] = epoch_per_exposure
 
     # Per-exposure library cube: a fixed grid, or the fitted focus blend.
     cube_for: Dict[str, np.ndarray] = {}

@@ -15,8 +15,9 @@ Bar 2 verdict: in_research
 The reduce_hst_f160w science project fitted the four individual exposures instead of a drizzled mosaic (its
 `results_summary.md` has the details).
 
-- **Stars:** the STScI library PSF fits stars on the raw exposures to 0.8% of the peak, but only with the
-  project's own scripts, not yet with library code.
+- **Stars:** the STScI library PSF fits stars on the raw exposures to 0.8% of the peak with the project's own
+  scripts. The library's default route now gives the same on 1430 and 0252 (0.84% and 0.78%; 6.4% on 0946 from
+  one star, [psf_default_hst.md](psf_default_hst.md)), but not yet from a workspace script.
 - **Lensing:** fitting the four exposures removes the drizzle checkerboard once the exposure offsets are fitted
   with the lens centre fixed (1430 cores 0.6-1.2% of peak, 1.7-3.0 sigma). This also used project scripts.
 

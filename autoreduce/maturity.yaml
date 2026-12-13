@@ -35,13 +35,13 @@ rows:
       ruled: true
       date: 2026-12-13
       evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f814w.md
-      note: The library has no library-PSF route yet; the 1430 central misfit is still open.
+      note: The STScI library PSF (stdpsf) is now the HST default and beats route A on held-out stars (docs/maturity/psf_default_hst.md); the 1430 central misfit is still open.
     bar2_lensing:
       status: in_research
       ruled: true
       date: 2026-12-13
       evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f814w.md
-      note: The 0946 subhalo is recovered; the default PSF and the lens-core excess are still open.
+      note: The 0946 subhalo is recovered on a reduction from before the library-PSF default; lensing with that PSF and the lens-core excess are still open.
 
   - instrument: hst_acs
     filter: F814W
@@ -83,7 +83,7 @@ rows:
       ruled: true
       date: 2026-12-13
       evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f160w.md
-      note: Passes with the project's scripts (0.8% core RMS); not yet with library code.
+      note: Passes with the project's scripts (0.8% core RMS); library code gives 0.8% on 1430 and 0252 (docs/maturity/psf_default_hst.md), not yet from a workspace script.
     bar2_lensing:
       status: in_research
       ruled: true

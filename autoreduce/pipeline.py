@@ -305,6 +305,21 @@ def _inject(ctx: _StageContext) -> None:
     ctx.record["inject"] = fragment
 
 
+def _check_library_psf_epoch(ctx: _StageContext) -> None:
+    """
+    The library-PSF route's ACS epoch check (PyAutoReduce#121, finding 5):
+    every exposure needs EXPSTART and the stack must lie in one servicing
+    epoch. Headers only, so it runs before the science drizzle and before any
+    library file is fetched rather than at the PSF stage.
+    """
+    spec = ctx.spec
+    if spec.psf_backend != "stdpsf" or spec.psf_from_frames:
+        return
+    from .psf import stdpsf as stdpsf_mod
+
+    stdpsf_mod.check_single_epoch(ctx.adapter.key, ctx.exposures)
+
+
 def _align(ctx: _StageContext) -> None:
     if ctx.adapter.observatory == "keck":
         # Raw NIRC2 header WCS is approximate; relative registration is
@@ -1220,6 +1235,7 @@ def reduce_target(
     _align(ctx)
     _ground_prepare(ctx)
     _inject(ctx)
+    _check_library_psf_epoch(ctx)
     sci, header, wht, exptime = _combine(ctx)
     if ctx.adapter.archive != "koa":
         _record_exposure_state(ctx, header)

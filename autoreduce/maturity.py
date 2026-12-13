@@ -13,14 +13,23 @@ every workspace status surface is generated from it (R3); verdicts are the
 human's, recorded with evidence (R4); nothing is deleted (R7). See
 ``docs/maturity/README.md``.
 
+Schema version 2 (PyAutoReduce#113, Astra finding 9): a ``passed`` bar
+carries a ``reproduction`` block (the autoreduce_workspace script, the
+PyAutoReduce revision and a result reference), and every decision page
+states each bar's verdict on a machine-readable line, ``Bar 1 verdict:
+<status>`` and ``Bar 2 verdict: <status>``, which must match the YAML. The
+validator checks the evidence is there and consistent; the human still
+decides.
+
 Pure stdlib + PyYAML, so ``import autoreduce`` stays light.
 """
 
 import datetime
+import re
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import yaml
 
@@ -38,6 +47,12 @@ STATUSES = ("unresearched", "in_research", "passed", "failed")
 BARS = ("bar1_stars", "bar2_lensing")
 BAR_LABELS = {"bar1_stars": "Stars", "bar2_lensing": "Lensing"}
 RECORD_PATH = "autoreduce/maturity.yaml"
+SCHEMA_VERSION = 2
+# Fields of a passed bar's reproduction block, each a non-empty string.
+REPRODUCTION_FIELDS = ("script", "pyautoreduce_revision", "result")
+# Decision-page line per bar: "Bar 1 verdict: <status>" (bar1_stars), "Bar 2 ..." (bar2_lensing).
+VERDICT_LINE = re.compile(r"^Bar ([12]) verdict: (\S+)$")
+BAR_NUMBERS = {"bar1_stars": 1, "bar2_lensing": 2}
 
 
 @dataclass(frozen=True)
@@ -47,6 +62,7 @@ class Bar:
     date: Optional[str]
     evidence: Optional[str]
     note: str
+    reproduction: Optional[Dict[str, str]] = None
 
     @property
     def label(self) -> str:
@@ -101,15 +117,17 @@ def validate(data: dict) -> List[str]:
     """
     Return a list of schema errors in a parsed record (empty when valid).
 
-    A bar's status must be known; ``passed`` requires ``ruled: true``; a ruled
-    bar needs a date and evidence. ``failed`` may stand as a proposal. The
-    decision-page rule is checked by ``missing_decision_pages``.
+    A bar's status must be known; ``passed`` requires ``ruled: true`` and a
+    ``reproduction`` block whose ``script``, ``pyautoreduce_revision`` and
+    ``result`` are non-empty strings; a ruled bar needs a date and evidence.
+    ``failed`` may stand as a proposal. The decision-page rules are checked
+    by :func:`decision_page_errors`.
     """
     errors = []
     if not isinstance(data, dict):
         return ["record is not a mapping"]
-    if data.get("schema_version") != 1:
-        errors.append(f"schema_version must be 1, got {data.get('schema_version')!r}")
+    if data.get("schema_version") != SCHEMA_VERSION:
+        errors.append(f"schema_version must be {SCHEMA_VERSION}, got {data.get('schema_version')!r}")
     rows = data.get("rows")
     if not isinstance(rows, list) or not rows:
         return errors + ["record has no rows"]
@@ -148,6 +166,22 @@ def validate(data: dict) -> List[str]:
                 errors.append(f"{where} {bar_name}: ruled must be true or false")
             if status == "passed" and ruled is not True:
                 errors.append(f"{where} {bar_name}: passed requires ruled: true")
+            reproduction = bar.get("reproduction")
+            if status == "passed":
+                if not isinstance(reproduction, dict):
+                    errors.append(
+                        f"{where} {bar_name}: passed requires a reproduction block "
+                        f"({', '.join(REPRODUCTION_FIELDS)})"
+                    )
+                else:
+                    for field in REPRODUCTION_FIELDS:
+                        value = reproduction.get(field)
+                        if not isinstance(value, str) or not value.strip():
+                            errors.append(
+                                f"{where} {bar_name}: reproduction.{field} must be a non-empty string"
+                            )
+            elif reproduction is not None and not isinstance(reproduction, dict):
+                errors.append(f"{where} {bar_name}: reproduction must be a mapping")
             if ruled is True and (not bar.get("date") or not bar.get("evidence")):
                 errors.append(f"{where} {bar_name}: a ruled bar needs a date and evidence")
             date = bar.get("date")
@@ -161,23 +195,77 @@ def validate(data: dict) -> List[str]:
     return errors
 
 
-def missing_decision_pages(rows: List[MaturityRow], docs_dir) -> List[str]:
-    """
-    Return the decision pages ``docs_dir`` lacks.
+def _needs_page(row: MaturityRow) -> bool:
+    """A row needs a decision page once any bar is ruled with a status other than unresearched."""
+    return any(
+        getattr(row, bar).ruled and getattr(row, bar).status != "unresearched"
+        for bar in BARS
+    )
 
-    A row needs a page once any of its bars is ruled with a status other than
-    ``unresearched`` (a ruled unresearched bar has nothing to evidence).
+
+def page_verdicts(text: str) -> Dict[int, List[str]]:
+    """
+    The verdict lines of a decision page: ``{bar number: [status, ...]}``
+    from every line that reads exactly ``Bar <1|2> verdict: <status>``.
+    """
+    found: Dict[int, List[str]] = {}
+    for line in text.splitlines():
+        match = VERDICT_LINE.match(line.strip())
+        if match:
+            found.setdefault(int(match.group(1)), []).append(match.group(2))
+    return found
+
+
+def decision_page_errors(rows: List[MaturityRow], docs_dir) -> List[str]:
+    """
+    Return the decision-page problems under ``docs_dir`` (empty when none).
+
+    A row whose bar is ruled with a status other than ``unresearched`` needs
+    a page. Every page that exists for a row must state each bar's verdict
+    once, on a line reading exactly ``Bar 1 verdict: <status>`` /
+    ``Bar 2 verdict: <status>``, matching the YAML status.
     """
     docs_dir = Path(docs_dir)
-    missing = []
+    errors = []
     for row in rows:
-        if any(
-            getattr(row, bar).ruled and getattr(row, bar).status != "unresearched"
-            for bar in BARS
-        ):
-            if not (docs_dir / row.page_name).is_file():
-                missing.append(row.page_name)
-    return missing
+        page = docs_dir / row.page_name
+        if not page.is_file():
+            if _needs_page(row):
+                errors.append(f"{row.page_name}: missing decision page")
+            continue
+        verdicts = page_verdicts(page.read_text(encoding="utf-8"))
+        for bar_name in BARS:
+            number = BAR_NUMBERS[bar_name]
+            status = getattr(row, bar_name).status
+            stated = verdicts.get(number, [])
+            if len(stated) != 1:
+                errors.append(
+                    f"{row.page_name}: needs exactly one 'Bar {number} verdict: <status>' line, "
+                    f"found {len(stated)}"
+                )
+            elif stated[0] != status:
+                errors.append(
+                    f"{row.page_name}: page says 'Bar {number} verdict: {stated[0]}' but "
+                    f"{RECORD_PATH} has {bar_name} {status}"
+                )
+    return errors
+
+
+def missing_decision_pages(rows: List[MaturityRow], docs_dir) -> List[str]:
+    """
+    Return the decision pages ``docs_dir`` lacks or that disagree with the
+    record (page names, in row order; :func:`decision_page_errors` says why).
+
+    A row needs a page once any of its bars is ruled with a status other than
+    ``unresearched`` (a ruled unresearched bar has nothing to evidence); a
+    page must state each bar's verdict as the YAML records it.
+    """
+    bad = []
+    for error in decision_page_errors(rows, docs_dir):
+        name = error.split(":", 1)[0]
+        if name not in bad:
+            bad.append(name)
+    return bad
 
 
 def _bar(raw: dict) -> Bar:
@@ -187,6 +275,7 @@ def _bar(raw: dict) -> Bar:
         date=_date_str(raw.get("date")),
         evidence=raw.get("evidence"),
         note=raw.get("note", ""),
+        reproduction=raw.get("reproduction"),
     )
 
 

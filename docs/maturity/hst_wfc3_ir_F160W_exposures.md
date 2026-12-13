@@ -6,6 +6,10 @@
 - **Date:** 2026-12-13
 - **Ruled by:** Jammy2211 (human), in the data-reduction phase 2 session
 
+Bar 1 verdict: in_research
+
+Bar 2 verdict: in_research
+
 ## Evidence
 
 The reduce_hst_f160w science project fitted the four individual exposures instead of a drizzled mosaic (its

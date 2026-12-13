@@ -12,12 +12,19 @@
 #   R7  Nothing is deleted. Unresearched instruments keep their code and
 #       scripts; they just say they are unresearched.
 #
+#   A `passed` bar also needs a `reproduction:` block (schema 2,
+#   PyAutoReduce#113): `script` (the autoreduce_workspace script),
+#   `pyautoreduce_revision` (the PyAutoReduce main commit it ran on) and
+#   `result` (where the reproduced numbers are). Each decision page states
+#   every bar's verdict on its own line, `Bar 1 verdict: <status>` and
+#   `Bar 2 verdict: <status>`, matching this file.
+#
 # Bars: bar1_stars = residuals on stars or other objects are good;
 #       bar2_lensing = used successfully in PyAutoLens, passing lensing metrics.
 # Status: unresearched | in_research | passed | failed.
 # See docs/maturity/README.md for how to change a row.
 
-schema_version: 1
+schema_version: 2
 
 rows:
   - instrument: hst_acs

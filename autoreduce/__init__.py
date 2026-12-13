@@ -23,3 +23,7 @@ except PackageNotFoundError:
 
 from .target import TargetSpec
 from .pipeline import reduce_target
+
+# Rebinds the ``autoreduce.maturity`` attribute to the reader function; import
+# the module's helpers with ``from autoreduce.maturity import ...``.
+from .maturity import maturity

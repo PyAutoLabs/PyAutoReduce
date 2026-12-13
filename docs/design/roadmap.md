@@ -4,6 +4,9 @@ Skeleton only: each section becomes its own design pass (and its own
 PyAutoMind prompt) when its predecessor nears shipping. Nothing here is
 committed design; it exists so phase-1 code doesn't paint us into a corner.
 
+How far each instrument's reduction has been proven now lives in one record,
+`autoreduce/maturity.yaml` (see [`docs/maturity/README.md`](../maturity/README.md)).
+
 ## Instrument-adapter abstraction (the phase-1 obligation)
 
 The one thing phase 1 must get right for everything below: pipeline stages
@@ -13,7 +16,7 @@ geometry, calibrated-product naming (`_flc` vs `_flt` vs `_cal`), units and
 gain, recommended combine parameters, and the PSF-model source. ACS/WFC is
 adapter #1; nothing outside `instruments/` may mention a detector by name.
 
-## HST/WFC3 (IR + UVIS) — **in progress (phase 2, PyAutoReduce#4)**
+## HST/WFC3 (IR + UVIS)
 
 - Design deltas live in [`wfc3.md`](wfc3.md); adapters `wfc3_uvis` /
   `wfc3_ir` implemented. UVIS is ACS-like (CTE-corrected `_flc`); IR differs
@@ -22,7 +25,7 @@ adapter #1; nothing outside `instruments/` may mention a detector by name.
 - Other ACS/WFC3 filters (F435W, F606W…) are config, not code: the adapter
   already parameterizes the filter-dependent pieces.
 
-## JWST (NIRCam first) — **in progress (phase 3, PyAutoReduce#6)**
+## JWST (NIRCam first)
 
 - Design deltas live in [`jwst.md`](jwst.md); adapters `nircam_sw`/`nircam_lw`
   + the combine-backend dispatch (`astrodrizzle` | `jwst_image3`) implemented;
@@ -30,7 +33,7 @@ adapter #1; nothing outside `instruments/` may mention a detector by name.
   bands, against the autolens_assistant demo dataset.
 - PSF: STPSF tier-2 back-end still open (tier-1 ePSF carries over).
 
-## Keck NIRC2 AO — **in progress (phase 4, PyAutoReduce#11)**
+## Keck NIRC2 AO
 
 - Design deltas live in [`keck_ao.md`](keck_ao.md); adapters `nirc2_narrow` /
   `nirc2_wide`, the acquire-backend seam (`archive: koa | mast`, PyKOA), the
@@ -41,7 +44,7 @@ adapter #1; nothing outside `instruments/` may mention a detector by name.
 - Open: wide-camera distortion, subarrays, MULTISAM read noise, north-up
   resampling (see keck_ao.md open items).
 
-## ALMA interferometry — **in progress (phase 5, PyAutoReduce#14)**
+## ALMA interferometry
 
 - Design lives in [`alma.md`](alma.md); the first visibility-domain product
   family: calibrated measurement sets → the `al.Interferometer.from_fits`
@@ -81,7 +84,7 @@ cosmic-ray masks, the WCS manifest with measured relative registration
 
 ## Other instruments / surveys
 
-- **Survey colour context — in progress (issue #50)**: the `cutout`
+- **Survey colour context (issue #50)**: the `cutout`
   domain, design in [`surveys.md`](surveys.md) — Legacy Surveys (the DES
   door, with invvar noise), SDSS, Pan-STARRS; fetch + package, never
   reduce; noise/PSF optional by design. HSC (auth-gated) and

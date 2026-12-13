@@ -59,6 +59,41 @@ def _native_peak_max(bunit: str, exptime: float, adapter, selection):
     )
 
 
+def _select_frame_stars(work, dq, hdr, primary, adapter, selection, target_xy):
+    """
+    ``find_stars`` on one native frame with the saturation policy of route A
+    (PyAutoReduce#97 phase 4a, #111 Astra finding 4).
+
+    Up-the-ramp detectors (WFC3/IR, NIRCam) fit the rate from unsaturated
+    reads, so the full-well / EXPTIME cut would reject usable bright stars
+    (91 e-/s on a 599 s F160W exposure). For them the rate cut is dropped and
+    a candidate is rejected when this frame's own DQ carries
+    ``adapter.saturation_dq_bits`` within 1.5 pixels of its centroid. Other
+    detectors keep the full-well cut. Returns ``(found, saturation record)``.
+    """
+    from . import star_identity
+
+    if getattr(adapter, "up_the_ramp", False):
+        bits = int(getattr(adapter, "saturation_dq_bits", 0))
+        found = stars_mod.find_stars(work, selection, target_xy=target_xy, peak_max=None)
+        record = {"method": "frame_dq" if bits else "none", "peak_max": None, "dq_bits": bits,
+                  "rate_cut_dropped": "up-the-ramp detector: the rate is fit from unsaturated reads"}
+        if found is not None and bits:
+            flagged = star_identity.saturated_at_pixels(
+                dq, found["xcentroid"], found["ycentroid"], bits
+            )
+            record["n_removed_by_saturation_cut"] = int(flagged.sum())
+            found = found[~flagged]
+        return found, record
+    from ..package.frames import _exposure_time
+
+    peak_max = _native_peak_max(
+        str(hdr.get("BUNIT", "")), _exposure_time(primary), adapter, selection
+    )
+    found = stars_mod.find_stars(work, selection, target_xy=target_xy, peak_max=peak_max)
+    return found, {"method": "rate_cut" if peak_max is not None else "none", "peak_max": peak_max}
+
+
 def _prepare_frame(hdul, extver: int, spec: TargetSpec, adapter: InstrumentAdapter):
     """Shared native-frame preprocessing for the per-frame PSF back-ends.
 
@@ -78,7 +113,7 @@ def _prepare_frame(hdul, extver: int, spec: TargetSpec, adapter: InstrumentAdapt
     """
     from astropy.wcs import WCS
 
-    from ..package.frames import _exposure_time, _sky_level
+    from ..package.frames import _sky_level
 
     sci_hdu = hdul["SCI", extver]
     dq = hdul["DQ", extver].data
@@ -109,12 +144,11 @@ def _prepare_frame(hdul, extver: int, spec: TargetSpec, adapter: InstrumentAdapt
     wcs_full = WCS(hdr, fobj=hdul, naxis=2)
     x, y = wcs_full.world_to_pixel_values(spec.ra, spec.dec)
     selection = stars_mod.StarSelection()
-    peak_max = _native_peak_max(
-        str(hdr.get("BUNIT", "")), _exposure_time(primary), adapter, selection
+    found, saturation = _select_frame_stars(
+        work, dq, hdr, primary, adapter, selection, (float(x), float(y))
     )
-    found = stars_mod.find_stars(
-        work, selection, target_xy=(float(x), float(y)), peak_max=peak_max
-    )
+    if found is not None:
+        found.meta["saturation"] = saturation
     return (
         work,
         err,
@@ -225,4 +259,5 @@ def frame_epsf_model(hdul, extver: int, spec: TargetSpec, adapter: InstrumentAda
         "n_stars_used": diag.get("n_stars_used"),
         "fwhm_pix": diag.get("fwhm_pix"),
         "n_patched_pixels": n_patched,
+        "saturation": found.meta.get("saturation"),
     }

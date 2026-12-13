@@ -628,10 +628,6 @@ def saturated_in_exposures(
     dec = np.asarray(dec, dtype=float)
     flagged = np.zeros(ra.size, dtype=bool)
     n_read, errors = 0, []
-    r = int(np.ceil(radius_pix))
-    oy, ox = np.mgrid[-r : r + 1, -r : r + 1]
-    disc = np.hypot(ox, oy) <= radius_pix
-    oy, ox = oy[disc], ox[disc]
     for path in exposures:
         try:
             with fits.open(path) as hdul:
@@ -648,13 +644,7 @@ def saturated_in_exposures(
                         continue
                     wcs = WCS(hdu.header, hdul)
                     x, y = wcs.world_to_pixel_values(ra, dec)
-                    ny, nx = dq.shape
-                    for i in range(ra.size):
-                        xi, yi = int(round(float(x[i]))), int(round(float(y[i])))
-                        xs, ys = xi + ox, yi + oy
-                        inside = (xs >= 0) & (xs < nx) & (ys >= 0) & (ys < ny)
-                        if inside.any() and (dq[ys[inside], xs[inside]] & dq_bits).any():
-                            flagged[i] = True
+                    flagged |= saturated_at_pixels(dq, x, y, dq_bits, radius_pix)
                     read_any = True
                 n_read += int(read_any)
         except Exception as exc:  # noqa: BLE001 - recorded; the cut then has no evidence
@@ -663,3 +653,36 @@ def saturated_in_exposures(
     if errors:
         info["errors"] = errors[:5]
     return flagged, info
+
+
+def saturated_at_pixels(
+    dq: np.ndarray,
+    x: Sequence[float],
+    y: Sequence[float],
+    dq_bits: int,
+    radius_pix: float = 1.5,
+) -> np.ndarray:
+    """
+    Flag pixel positions ``(x, y)`` (0-based) whose DQ pixels within
+    ``radius_pix`` carry any of ``dq_bits``: the per-exposure test behind
+    :func:`saturated_in_exposures`, also used directly on a single native frame
+    (:mod:`autoreduce.psf.frame_epsf`). Non-finite or off-array positions are
+    not flagged.
+    """
+    dq = np.asarray(dq)
+    x = np.atleast_1d(np.asarray(x, dtype=float))
+    y = np.atleast_1d(np.asarray(y, dtype=float))
+    flagged = np.zeros(x.size, dtype=bool)
+    r = int(np.ceil(radius_pix))
+    oy, ox = np.mgrid[-r : r + 1, -r : r + 1]
+    disc = np.hypot(ox, oy) <= radius_pix
+    oy, ox = oy[disc], ox[disc]
+    ny, nx = dq.shape
+    for i in range(x.size):
+        if not (np.isfinite(x[i]) and np.isfinite(y[i])):
+            continue
+        xs, ys = int(round(float(x[i]))) + ox, int(round(float(y[i]))) + oy
+        inside = (xs >= 0) & (xs < nx) & (ys >= 0) & (ys < ny)
+        if inside.any() and (dq[ys[inside], xs[inside]] & int(dq_bits)).any():
+            flagged[i] = True
+    return flagged

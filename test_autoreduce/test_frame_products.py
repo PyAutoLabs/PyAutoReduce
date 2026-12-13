@@ -673,6 +673,67 @@ class TestFramePsf:
         assert diag["cr_screen"] == "DQ-patched"
 
 
+class TestUpTheRampFrameSaturation:
+    """Native-frame star selection on up-the-ramp detectors (#111, Astra
+    finding 4): saturation from the frame's DQ, not full well / EXPTIME."""
+
+    @staticmethod
+    def _ir_frame(sat_dq_at=None):
+        hdul = _frame_hdul(
+            nchips=1, bunit="ELECTRONS/S", exptime=599.0, mdrizsky=0.0,
+            sci_value=0.0, err_value=1.0, shape=(300, 300),
+        )
+        rng = np.random.default_rng(7)
+        yy, xx = np.mgrid[0:300, 0:300]
+        sci = rng.normal(size=(300, 300))
+        # (x, y, peak e-/s): two bright ramp-fitted stars far above the
+        # 0.7 * 78000 / 599 = 91 e-/s rate cut, one faint star below it.
+        stars = [(200.3, 200.6, 2000.0), (200.2, 80.4, 1500.0), (80.7, 200.1, 60.0)]
+        for x0, y0, peak in stars:
+            sci += peak * np.exp(-((xx - x0) ** 2 + (yy - y0) ** 2) / (2 * 1.1**2))
+        hdul["SCI", 1].data = sci
+        if sat_dq_at is not None:
+            hdul["DQ", 1].data[sat_dq_at[1], sat_dq_at[0]] = 256
+        return hdul, stars
+
+    @staticmethod
+    def _found_xy(found):
+        return np.column_stack([np.asarray(found["xcentroid"]), np.asarray(found["ycentroid"])])
+
+    def test_bright_unsaturated_ramp_star_is_kept(self):
+        from autoreduce.psf.frame_epsf import _prepare_frame
+
+        hdul, stars = self._ir_frame()
+        _w, _e, found, *_ = _prepare_frame(hdul, 1, _spec(), instruments.get("wfc3_ir"))
+        xy = self._found_xy(found)
+        for x0, y0, _peak in stars:
+            assert np.hypot(xy[:, 0] - x0, xy[:, 1] - y0).min() < 1.0
+        assert found.meta["saturation"]["method"] == "frame_dq"
+        assert found.meta["saturation"]["n_removed_by_saturation_cut"] == 0
+
+    def test_saturation_dq_bit_rejects_the_star(self):
+        from autoreduce.psf.frame_epsf import _prepare_frame
+
+        # Bit 256 on a diagonal neighbour of the second star's centre.
+        hdul, stars = self._ir_frame(sat_dq_at=(201, 81))
+        _w, _e, found, *_ = _prepare_frame(hdul, 1, _spec(), instruments.get("wfc3_ir"))
+        xy = self._found_xy(found)
+        d = [np.hypot(xy[:, 0] - x0, xy[:, 1] - y0).min() for x0, y0, _p in stars]
+        assert d[0] < 1.0 and d[2] < 1.0
+        assert d[1] > 5.0
+        assert found.meta["saturation"]["n_removed_by_saturation_cut"] == 1
+
+    def test_ccd_keeps_the_full_well_rate_cut(self):
+        from autoreduce.psf.frame_epsf import _prepare_frame
+
+        hdul, stars = self._ir_frame()
+        _w, _e, found, *_ = _prepare_frame(hdul, 1, _spec(), instruments.get("acs_wfc"))
+        assert found.meta["saturation"]["method"] == "rate_cut"
+        xy = self._found_xy(found)
+        # ACS cap 0.7 * 80000 / 599 = 93 e-/s: only the faint star survives.
+        assert len(xy) == 1 and np.hypot(xy[0, 0] - 80.7, xy[0, 1] - 200.1) < 1.0
+
+
 class TestPsfFromFrames:
     def _starry_exposure(self, tmp_path):
         hdul = _frame_hdul(nchips=1, shape=(400, 400))

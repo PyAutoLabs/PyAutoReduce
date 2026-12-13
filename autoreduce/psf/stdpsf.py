@@ -394,8 +394,12 @@ def fit_focus(stamps: Sequence[Dict], level_models: Callable[[int], Dict[int, ob
     chi_ref, a, b, w = min(refine)
     if w == 0.0:
         b = a
-    dof = int(sum(int(s["good"].sum()) for s in stamps) - 4 * len(stamps))
-    return {"n_stars": len(stamps), "fitted": True, "dof": dof,
+    # Degrees of freedom: a fixed focus level fits flux, x, y and sky per star;
+    # the optimised focus also chose one shared focus parameter from the same
+    # stamps (PyAutoReduce#119, finding 19).
+    dof_fixed = int(sum(int(s["good"].sum()) for s in stamps) - 4 * len(stamps))
+    return {"n_stars": len(stamps), "fitted": True,
+            "dof_fixed_level": dof_fixed, "dof_fitted_focus": dof_fixed - 1,
             "chi2_by_level": [float(c) for c in chi], "best_level": best,
             "blend": {"a": int(a), "b": int(b), "w": round(float(w), 4), "chi2": float(chi_ref)},
             "focus_level": float(a + w * (b - a))}
@@ -611,7 +615,7 @@ def build_stdpsf(
     cache_root=None,
     stars=None,
     star_header=None,
-    ok_bits: int = 0,
+    drizzle_record: Optional[Dict] = None,
     drizzle_fn: Callable = None,
     downloader: Callable = None,
 ):
@@ -620,10 +624,19 @@ def build_stdpsf(
     ``(psf, psf_full, record, native)`` where ``native`` is
     ``{"models": {chip name: model at the target}, "fwhm_models": {...}}``
     for the exposure-side star tests.
+
+    ``drizzle_record`` is the science combine's provenance (its
+    ``drizzle_kwargs.final_bits``). The ACS focus fit reads star stamps with
+    the star-fit DQ policy
+    (:func:`autoreduce.validation.star_validation.star_fit_dq_policy`: the
+    science good bits minus saturation and unusable-core bits), never the
+    science drizzle's own bits, which accept saturated pixels (PyAutoReduce#119,
+    finding 2). Both are recorded.
     """
     from astropy.wcs import WCS
 
     from ..package.frames import unique_exposure_identities
+    from ..validation.star_validation import star_fit_dq_policy
     from ..validation.star_tests import heldout_split
     from .epsf import fit_moffat_fwhm
 
@@ -655,6 +668,7 @@ def build_stdpsf(
                 level_cache[i] = {e: chip_model(library["data"][i], library, e, n_chips) for e in range(1, n_chips + 1)}
             return level_cache[i]
 
+        dq_policy = star_fit_dq_policy(adapter, drizzle_record, len(exposures))
         radec_build = np.zeros((0, 2))
         n_build = 0
         if stars is not None and len(stars) > 0:
@@ -665,12 +679,16 @@ def build_stdpsf(
             wcs = WCS(star_header if star_header is not None else header)
             radec_build = np.asarray(wcs.pixel_to_world_values(xs[idx_a], ys[idx_a]), dtype=float).T
         for path in exposures:
-            stamps = exposure_star_stamps(path, radec_build, ok_bits)
+            stamps = exposure_star_stamps(path, radec_build, dq_policy["ok_bits"])
             per_exposure[path.name] = fit_focus(stamps, level_models, n_levels)
         fitted = [r["focus_level"] for r in per_exposure.values() if r.get("fitted")]
         record["focus"] = {
             "stars": "the build half of the route-A star list (star_tests.heldout_split); the held-out half is not used",
-            "n_build_stars": int(n_build), "ok_bits": int(ok_bits),
+            "n_build_stars": int(n_build), "ok_bits": int(dq_policy["ok_bits"]),
+            "dq_policy": {"star_fit_ok_bits": int(dq_policy["ok_bits"]),
+                          "science_final_bits": int(dq_policy["science_final_bits"]),
+                          "always_bad_bits": int(dq_policy["always_bad_bits"]),
+                          "rule": dq_policy["rule"]},
             "stamp": f"{2 * FOCUS_STAMP_HALF + 1} x {2 * FOCUS_STAMP_HALF + 1} native pixels",
             "peak_range_e": list(FOCUS_PEAK_RANGE_E),
         }
@@ -680,9 +698,12 @@ def build_stdpsf(
                 if r.get("fitted"):
                     b = r["blend"]
                 else:
+                    # The kernel is built from the quantised blend, so the
+                    # recorded focus is the blend's, the median kept beside it.
                     b = blend_from_level(median_level, n_levels)
                     r.update(assigned="median fitted focus of the other exposures", blend=b,
-                             focus_level=median_level)
+                             focus_level=float(b["a"] + b["w"] * (b["b"] - b["a"])),
+                             median_fitted_focus=median_level)
                 cube_for[name] = blend_cube(library, b["a"], b["b"], b["w"])
             record["focus"]["route"] = "fitted per exposure"
         else:
@@ -721,7 +742,8 @@ def build_stdpsf(
     for fr in frames:
         r = per_exposure.get(fr["file"])
         if r is not None:
-            fr["focus"] = {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "assigned") if r.get(k) is not None}
+            fr["focus"] = {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "assigned", "median_fitted_focus")
+                           if r.get(k) is not None}
 
     # Native models for every chip, keyed like the star tests' exposure images:
     # the grid interpolates to each star's own detector position. The native
@@ -741,8 +763,9 @@ def build_stdpsf(
         "psf_radec": [ra_c, dec_c],
         "target_pixel_float": [px, py],
         "frames": frames,
-        "focus_per_exposure": {n: {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "dof", "best_level",
-                                                           "chi2_by_level", "assigned") if r.get(k) is not None}
+        "focus_per_exposure": {n: {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "dof_fixed_level",
+                                                           "dof_fitted_focus", "best_level", "chi2_by_level",
+                                                           "assigned", "median_fitted_focus") if r.get(k) is not None}
                                for n, r in per_exposure.items()},
         "drizzle_kwargs": kwargs,
         "dials": {"final_scale": kwargs.get("final_scale"), "final_pixfrac": kwargs.get("final_pixfrac"),

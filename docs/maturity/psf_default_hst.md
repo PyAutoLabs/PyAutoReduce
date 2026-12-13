@@ -41,7 +41,9 @@ over unchanged: exposure core RMS 0.82% and drizzled FWHM 0.175-0.184".
 | 1430+4105 | 0.177" / 0.200" / 0.177" | 0.84% (4) |
 | 0252+0039 | 0.184" / 0.203" / 0.184" | 0.78% (2) |
 
-Route A could not run the held-out test on 1430 and 0252: half of the 14-16 stars is fewer than 8.
+Route A could not run the held-out test on 1430 and 0252. The split gave build halves of 9 (of 17 selected
+stars, 1430) and 8 (of 16, 0252), and on both only 7 build stars survived the ePSF cutout and quality cuts, fewer
+than the 8 the ePSF needs.
 
 **F814W (ACS/WFC, focus fitted per exposure).** Reduced chi-squared, median over the bright half of the held-out
 stars:

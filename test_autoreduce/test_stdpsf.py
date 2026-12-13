@@ -444,3 +444,123 @@ class TestRelativePaths:
         run = combine.combine_star_pass if star_pass else combine.combine
         run([Path("ia1l00aaq_flt.fits")], spec, adapter, Path("output/work"))
         assert len(seen) == 1 and Path(seen[0]).is_absolute() and Path(seen[0]).samefile(exposure)
+
+
+class TestAcsFocusPath:
+    """
+    Findings 2 and 19 through the real ACS focus path of ``build_stdpsf``: a
+    synthetic two-chip ACS exposure, a 13-level STDPBF grid and build-half
+    stars, one of them with a saturated (DQ 256) core whose value sits inside
+    the focus peak window.
+    """
+
+    N_LEVELS = 13
+    CHIP = (200, 200)
+
+    def _library(self, directory):
+        from astropy.io import fits
+
+        sigmas = 0.8 + 0.06 * np.arange(self.N_LEVELS)
+        cube = np.stack([np.repeat(_gaussian_epsf(s)[None], 8, axis=0) for s in sigmas]).astype(np.float32)
+        directory.mkdir(parents=True, exist_ok=True)
+        header = _library_header(nx=2, ny=4, xs=(1, 200), ys=(1, 200, 2049, 2248))
+        fits.PrimaryHDU(cube, header=header).writeto(directory / "STDPBF_ACSWFC_F814W_SM4.fits")
+        return sigmas
+
+    def _chip_header(self, crval2):
+        from astropy.io import fits
+
+        h = fits.Header()
+        h["CTYPE1"], h["CTYPE2"] = "RA---TAN", "DEC--TAN"
+        h["CRPIX1"], h["CRPIX2"] = 100.0, 100.0
+        h["CRVAL1"], h["CRVAL2"] = CRVAL[0], crval2
+        h["CD1_1"], h["CD1_2"], h["CD2_1"], h["CD2_2"] = -0.05 / 3600, 0.0, 0.0, 0.05 / 3600
+        h["BUNIT"] = "ELECTRONS"
+        return h
+
+    def _exposure(self, path, stars, sigma, saturated, rootname="jabc01xyq"):
+        from astropy.io import fits
+
+        primary = fits.PrimaryHDU()
+        primary.header["ROOTNAME"] = rootname
+        primary.header["EXPSTART"] = 56000.0
+        primary.header["EXPTIME"] = 500.0
+        r = np.arange(self.CHIP[0])
+        yy, xx = np.meshgrid(r, r, indexing="ij")
+        sci = np.full(self.CHIP, 20.0)
+        dq = np.zeros(self.CHIP, np.int16)
+        for i, (x, y) in enumerate(stars):
+            sci += 2.0e5 * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2)) / (2 * np.pi * sigma ** 2)
+            if i == saturated:
+                cx, cy = int(round(x)), int(round(y))
+                sci[cy, cx] = 45000.0  # a clipped, saturated core: finite and below the 60000 e cut
+                dq[cy, cx] = 256
+        hdus = [primary]
+        for ext, crval2, data in ((1, CRVAL[1], sci), (2, CRVAL[1] + 1.0, np.full(self.CHIP, 20.0))):
+            hdus += [fits.ImageHDU(data.astype(np.float32), header=self._chip_header(crval2), name="SCI", ver=ext),
+                     fits.ImageHDU(np.sqrt(data + 25.0).astype(np.float32), name="ERR", ver=ext),
+                     fits.ImageHDU(dq if ext == 1 else np.zeros(self.CHIP, np.int16), name="DQ", ver=ext)]
+        fits.HDUList(hdus).writeto(path)
+        return path
+
+    STARS = [(40.3, 50.6), (100.2, 140.4), (160.7, 60.2)]  # x-sorted: ranks 0, 2 build; 1 held out
+
+    def _setup(self, tmp_path, monkeypatch, rootnames=("jabc01xyq",)):
+        from astropy.wcs import WCS
+
+        monkeypatch.setenv("AUTOREDUCE_OFFLINE", "1")
+        monkeypatch.delenv(stdpsf.ENV_DIR, raising=False)
+        sigmas = self._library(tmp_path / "cache" / stdpsf.DEFAULT_SUBDIR)
+        exposures = [self._exposure(tmp_path / f"{r}_flc.fits", self.STARS, sigmas[6], saturated=2, rootname=r)
+                     for r in rootnames]
+        header = self._chip_header(CRVAL[1])
+        header["NAXIS"], header["NAXIS1"], header["NAXIS2"] = 2, self.CHIP[1], self.CHIP[0]
+        ra, dec = (float(v) for v in WCS(header).pixel_to_world_values(100.0, 80.0))
+        spec = TargetSpec(name="synth", ra=ra, dec=dec, instrument="acs_wfc", filter_name="F814W",
+                          final_scale=0.05, final_pixfrac=1.0, psf_shape=(11, 11), psf_full_shape=(21, 21))
+        table = {"xcentroid": np.array([s[0] for s in self.STARS]),
+                 "ycentroid": np.array([s[1] for s in self.STARS])}
+        return exposures, spec, header, table
+
+    def _build(self, tmp_path, exposures, spec, header, table):
+        return stdpsf.build_stdpsf(
+            exposures, spec, instruments.get("acs_wfc"), header, tmp_path / "work",
+            cache_root=tmp_path / "cache", stars=table, star_header=header,
+            drizzle_record={"drizzle_kwargs": {"final_bits": 336}}, drizzle_fn=_identity_drizzle)
+
+    def test_saturated_core_is_not_a_focus_star(self, tmp_path, monkeypatch):
+        from astropy.wcs import WCS
+
+        (exposure,), spec, header, table = self._setup(tmp_path, monkeypatch)
+        stars = self.STARS
+        _psf, _full, record, _native = self._build(tmp_path, [exposure], spec, header, table)
+
+        focus = record["focus"]
+        assert focus["n_build_stars"] == 2
+        policy = focus["dq_policy"]
+        assert policy["science_final_bits"] == 336 and not policy["star_fit_ok_bits"] & 256
+        assert focus["ok_bits"] == policy["star_fit_ok_bits"]
+        per = record["focus_per_exposure"]["jabc01xyq_flc.fits"]
+        assert per["n_stars"] == 1  # the saturated build star is refused
+        assert per["focus_level"] == pytest.approx(6.0, abs=0.3)
+        # Finding 19: fixed-level and fitted-focus degrees of freedom are distinct.
+        assert per["dof_fitted_focus"] == per["dof_fixed_level"] - 1
+        # The science bits would have taken the saturated core.
+        assert len(stdpsf.exposure_star_stamps(exposure, np.array(
+            WCS(header).pixel_to_world_values([stars[2][0]], [stars[2][1]])).T, 336)) == 1
+
+    def test_median_fallback_records_the_quantised_focus(self, tmp_path, monkeypatch):
+        """Finding 19: an exposure without stars records the focus its kernel was built from."""
+        exposures, spec, header, table = self._setup(tmp_path, monkeypatch, ("jabc01aaq", "jabc01bbq", "jabc01ccq"))
+        results = iter([
+            {"n_stars": 2, "fitted": True, "blend": {"a": 5, "b": 5, "w": 0.0}, "focus_level": 5.0},
+            {"n_stars": 2, "fitted": True, "blend": {"a": 5, "b": 6, "w": 0.05}, "focus_level": 5.05},
+            {"n_stars": 0, "fitted": False},
+        ])
+        monkeypatch.setattr(stdpsf, "fit_focus", lambda *a, **k: next(results))
+        _psf, _full, record, _native = self._build(tmp_path, exposures, spec, header, table)
+        per = record["focus_per_exposure"]["jabc01ccq_flc.fits"]
+        assert per["median_fitted_focus"] == pytest.approx(5.025)
+        b = per["blend"]
+        assert per["focus_level"] == pytest.approx(b["a"] + b["w"] * (b["b"] - b["a"]))
+        assert per["focus_level"] in (pytest.approx(5.0), pytest.approx(5.05))

@@ -761,7 +761,6 @@ def _psf(ctx: _StageContext, sci, header, noise=None):
         # (build half); a star-poor field is exactly where this route is used,
         # so the star guard does not stop it.
         from .psf import fallback as fallback_mod
-        from .validation.star_validation import exposure_ok_bits
 
         psf, psf_full, psf_diag, native = fallback_mod.model_psf(
             ctx.exposures,
@@ -772,7 +771,8 @@ def _psf(ctx: _StageContext, sci, header, noise=None):
             cache_root=getattr(ctx.cache, "root", None),
             stars=stars,
             star_header=star_header,
-            ok_bits=exposure_ok_bits(adapter, ctx.record.get("drizzle"), len(ctx.exposures)),
+            # The focus fit applies the star-fit DQ policy to these (finding 2).
+            drizzle_record=ctx.record.get("drizzle"),
         )
         ctx.native_psf = native
         ctx.record["psf"] = {**star_pass_prov, **psf_diag, "star_selection": star_selection}

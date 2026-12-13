@@ -380,12 +380,216 @@ def test_package_writes_weight_fits_on_the_data_grid(tmp_path):
     assert np.allclose(weight, 1000.0, rtol=0.1)
 
 
+@pytest.mark.parametrize("drizzle, expected", [
+    ({"weight_type": "IVM", "resample_kwargs": {"pixel_scale": 0.03}}, "IVM"),  # JWST: no drizzle_kwargs
+    ({"weight_type": "INV_BKG_VAR", "nirc2_kwargs": {"kernel": "square"}}, "INV_BKG_VAR"),  # Keck NIRC2
+    ({"drizzle_kwargs": {"final_wht_type": "IVM"}}, "IVM"),  # a record from before weight_type
+])
+def test_weight_fits_names_every_backends_weight_type(tmp_path, drizzle, expected):
+    """Finding 17: WHTTYPE comes from the backend-independent drizzle.weight_type."""
+    from autoreduce import instruments
+    from autoreduce import pipeline as pipeline_mod
+
+    big = (101, 101)
+    rng = np.random.default_rng(2)
+    w = WCS(naxis=2)
+    w.wcs.crpix = [51.0, 51.0]
+    w.wcs.crval = [RA, DEC]
+    w.wcs.cdelt = [-0.065 / 3600, 0.065 / 3600]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    header = w.to_header()
+    header["BUNIT"] = "ELECTRONS/S"
+    sci = rng.normal(0, 1, big)
+    spec = TargetSpec(name="lens", ra=RA, dec=DEC, instrument="wfc3_ir", filter_name="F160W",
+                      final_scale=0.065, cutout_shape=SHAPE)
+    out = tmp_path / "lens"
+    out.mkdir()
+    ctx = pipeline_mod._StageContext(spec=spec, adapter=instruments.get("wfc3_ir"), cache=None,
+                                     out_dir=out, work_dir=out / "work")
+    ctx.record["drizzle"] = dict(drizzle)
+    pipeline_mod._package(ctx, sci, header, np.full(big, 1000.0), np.full(big, 0.01),
+                          _gauss((21, 21), 1.5), _gauss((61, 61), 1.5))
+    assert fits.getheader(out / "weight.fits")["WHTTYPE"] == expected
+
+
+def test_combine_provenance_records_the_weight_type():
+    from autoreduce import instruments
+    from autoreduce.drizzle._common import combine_provenance
+
+    spec = TargetSpec(name="x", ra=RA, dec=DEC, instrument="wfc3_ir")
+    args = (spec, instruments.get("wfc3_ir"), [], np.ones((5, 5)), "k", {})
+    assert combine_provenance(*args, weight_type="IVM")["weight_type"] == "IVM"
+    assert combine_provenance(*args)["weight_type"] == "unknown"
+
+
 def test_snr_norm_keeps_sky_and_bright_structure():
-    from autoreduce.report.sheet import snr_norm
+    from autoreduce.report.sheet import snr_display, snr_norm
 
     snr = np.concatenate([np.random.default_rng(3).normal(0, 1, 10000), np.linspace(10, 400, 200)])
     norm, ticks = snr_norm(snr)
-    assert norm.vmax > 10 and norm.vmin == -norm.vmax
-    assert 0 in ticks and 10 in ticks and 5 in ticks
-    # Sky noise (|S/N| ~ 1) and the arc (S/N ~ 20) map to distinct colours.
+    # From 0 (negatives shown as 0) to the 99.5th percentile; no negative ticks.
+    assert norm.vmin == 0.0
+    assert norm.vmax == pytest.approx(np.percentile(snr_display(snr), 99.5))
+    assert ticks[:4] == [0, 3, 5, 10] and min(ticks) == 0
+    shown = snr_display(np.array([-5.0, -0.1, 0.0, 2.0, np.nan]))
+    assert np.array_equal(shown[:4], [0.0, 0.0, 0.0, 2.0]) and np.isnan(shown[4])
+    # Sky noise (S/N ~ 1) and the arc (S/N ~ 20 against 100) map to distinct colours.
     assert abs(norm(1.0) - norm(0.0)) > 0.02 and abs(norm(20.0) - norm(100.0)) > 0.05
+
+def _footprint_axes(record, data_header=None):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from autoreduce.report.sheet import _footprints
+
+    fig, ax = plt.subplots()
+    _footprints(ax, record, data_header)
+    fig.canvas.draw()
+    return fig, ax
+
+
+def test_footprints_put_east_to_the_left():
+    """Finding 8: a chip east of the target (larger RA) is drawn left of it."""
+    import matplotlib.pyplot as plt
+
+    rec = _record()
+    rec["acquire"]["exposure_footprints"] = [
+        {"file": "east_flc.fits", "extver": 1,
+         "corners_radec": [[RA + 0.01, DEC - 0.005], [RA + 0.02, DEC - 0.005],
+                           [RA + 0.02, DEC + 0.005], [RA + 0.01, DEC + 0.005]]}]
+    fig, ax = _footprint_axes(rec)
+    chip = ax.patches[0].get_path().vertices
+    chip_display_x = ax.transData.transform(chip)[:, 0].mean()
+    target_display_x = ax.transData.transform([[0.0, 0.0]])[0, 0]
+    assert chip_display_x < target_display_x
+    plt.close(fig)
+
+
+def test_footprints_wrap_safe_and_rectangular_cutout():
+    import matplotlib.pyplot as plt
+
+    from autoreduce.report.sheet import tangent_offsets_arcmin
+
+    east, north = tangent_offsets_arcmin([359.99, 0.01], [0.0, 0.0], 0.0, 0.0)
+    assert np.allclose(east, [-0.6, 0.6], atol=1e-6) and np.allclose(north, 0.0, atol=1e-9)
+
+    rec = _record()
+    rec["target"]["ra"], rec["target"]["dec"] = 0.001, DEC
+    rec["acquire"]["exposure_footprints"] = [
+        {"file": "a_flc.fits", "extver": 1,
+         "corners_radec": [[359.99, DEC - 0.01], [0.01, DEC - 0.01], [0.01, DEC + 0.01], [359.99, DEC + 0.01]]}]
+    w = WCS(naxis=2)
+    w.wcs.crpix = [141.0, 76.0]
+    w.wcs.crval = [0.001, DEC]
+    w.wcs.cdelt = [-SCALE / 3600, SCALE / 3600]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    h = w.to_header()
+    h["NAXIS"], h["NAXIS1"], h["NAXIS2"] = 2, 281, 151
+    fig, ax = _footprint_axes(rec, h)
+    chip = ax.patches[0].get_path().vertices
+    assert np.ptp(chip[:, 0]) < 1.5  # arcmin: 0.02 deg wide, not a full revolution
+    (box,) = [line for line in ax.lines if line.get_label() == "data.fits cutout"]
+    bx, by = box.get_data()
+    assert np.ptp(bx) == pytest.approx(281 * SCALE / 60, rel=1e-3)
+    assert np.ptp(by) == pytest.approx(151 * SCALE / 60, rel=1e-3)
+    plt.close(fig)
+
+
+def test_in_sample_scores_are_not_called_held_out():
+    """Finding 9: the chi-squared labels follow the record's held_out; skip reasons survive."""
+    rec = _record()
+    summ = rec["validation"]["heldout_chi2"]["summary"]
+    summ.update(held_out=False, psf="the shipped kernel (this route is not rebuilt per half: stars not held out)")
+    rec["validation"]["aliasing"] = {"skipped": "no exposure chip yielded a tier-1 frame ePSF"}
+    rec["validation"]["native_vs_drizzled"] = {"skipped": "validate_exposures=False"}
+    headline = text_mod.star_headline(rec["validation"])
+    labels = [k for k, _v in headline["items"]]
+    assert not any(k.startswith("Held-out") for k in labels)
+    assert any(k.startswith("In-sample stars") and "bright half" in k for k in labels)
+    values = dict(headline["items"])
+    assert values["Aliasing test"] == "skipped: no exposure chip yielded a tier-1 frame ePSF"
+    assert values["Drizzled / native residual test"] == "skipped: validate_exposures=False"
+    md = text_mod.build_markdown(rec, __import__("pathlib").Path("."))
+    glance = md.split("## At a glance")[1].split("##")[0]
+    assert "In-sample stars" in glance and "Held-out" not in glance
+    assert "in-sample score, not a held-out one" in md
+    assert "Each test fits the shipped PSF" not in md
+
+
+def test_route_a_rebuilt_kernel_is_distinguished_from_the_delivered_one():
+    rec = _record()  # held_out=True, psf = "route A ePSF rebuilt from the build half"
+    md = text_mod.build_markdown(rec, __import__("pathlib").Path("."))
+    assert "Held-out stars, reduced chi-squared (bright half, median)" in md
+    assert "not the delivered kernel itself" in md
+    assert "Held-out stars: PSF fitted | route A ePSF rebuilt from the build half" in md
+
+
+@pytest.mark.parametrize("mode, applied", [("ivm", 1.0), ("ivm_times_r", 1.0), ("empirical", 1.35)])
+def test_noise_section_shows_the_applied_k(mode, applied):
+    """Finding 10: the applied k and the blank-sky measurement are separate rows."""
+    rec = _record()
+    rec["noise"] = {"recipe": "r", "mode": mode, "background_scale": applied, "casertano_r_reference": 1.36,
+                    "blank_sky": {"background_scale": 1.35, "n_blocks": 100, "sum_size_pix": 5}}
+    text = "\n".join(text_mod._noise_section(rec))
+    assert f"| k applied to the noise map | {text_mod._fmt(applied)} |" in text
+    assert "k measured on blank sky" in text and "1.35" in text
+    if mode == "empirical":
+        assert "k comes from 100 blank-sky blocks" in text and "sums of pixels" in text
+    else:
+        assert "k comes from" not in text and "sums of pixels" not in text
+        assert "diagnostic" in text
+
+
+def test_stale_frames_are_not_reported_against_a_new_record(tmp_path):
+    """Finding 11: a record without frames gets no frames report, and old generated frame reports go."""
+    folder = _dataset(tmp_path / "lens", _record())
+    (folder / "frames").mkdir()
+    (folder / "frames" / "manifest.json").write_text(json.dumps({"frames": [{"dir": "old_chip1"}]}))
+    (folder / "frames" / "reduction.md").write_text("previous run's frames report")
+    (folder / "frames" / "reduction.png").write_bytes(b"old")
+    written = autoreduce.report(folder)
+    assert set(written) == {"png", "md"}
+    assert not (folder / "frames" / "reduction.md").exists()
+    assert not (folder / "frames" / "reduction.png").exists()
+    assert (folder / "frames" / "manifest.json").exists()  # products are not the report's to delete
+
+
+def test_failed_sheet_leaves_no_stale_png(tmp_path, monkeypatch):
+    """Finding 11: a plotting failure never leaves the previous run's PNG beside the new Markdown."""
+    from autoreduce.report import sheet as sheet_mod
+
+    folder = _dataset(tmp_path / "lens", _record())
+    (folder / "reduction.png").write_bytes(b"previous run")
+
+    def broken(*a, **k):
+        raise RuntimeError("plot failed")
+
+    monkeypatch.setattr(sheet_mod, "build_sheet", broken)
+    with pytest.raises(RuntimeError, match="plot failed"):
+        autoreduce.report(folder)
+    assert (folder / "reduction.md").exists()
+    assert not (folder / "reduction.png").exists()
+    assert not list(folder.glob(".reduction.partial*"))
+
+
+def test_rerun_without_frames_archives_the_old_frames(tmp_path):
+    """Finding 11: the pipeline moves an earlier run's frames/ aside (never deletes it) and records where."""
+    from autoreduce import instruments
+    from autoreduce import pipeline as pipeline_mod
+
+    out = tmp_path / "lens"
+    (out / "frames" / "old_chip1").mkdir(parents=True)
+    (out / "frames" / "manifest.json").write_text("{}")
+    spec = TargetSpec(name="lens", ra=RA, dec=DEC, instrument="wfc3_ir", filter_name="F160W", frame_products=False)
+    ctx = pipeline_mod._StageContext(spec=spec, adapter=instruments.get("wfc3_ir"), cache=None,
+                                     out_dir=out, work_dir=out / "work")
+    ctx.record["package"] = {"products": []}
+    pipeline_mod._package_frames(ctx)
+    assert not (out / "frames").exists()
+    moved = out / ctx.record["package"]["stale_frames_moved_to"]
+    assert moved.name.startswith("frames.stale-") and (moved / "manifest.json").exists()
+    assert "frames" not in ctx.record
+    text = "\n".join(text_mod._package_section({"package": ctx.record["package"]}))
+    assert moved.name in text and "not products of this reduction" in text

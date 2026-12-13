@@ -233,6 +233,8 @@ def combine(
         wht,
         kwargs_key="nirc2_kwargs",
         kwargs=kwargs,
+        # Each frame weighted by 1 / its background variance (count-rate units).
+        weight_type="INV_BKG_VAR",
         tail={
             "registration_offsets_native_pix": [
                 [round(dy, 3), round(dx, 3)] for dy, dx in offsets

@@ -150,6 +150,10 @@ def _query_gaia(ra: float, dec: float, radius_deg: float, timeout_s: float):
 # Columns a cached catalogue must carry for matching (positions); the
 # point-source filter tolerates the others missing.
 REQUIRED_CACHE_COLUMNS = ("ra", "dec")
+# Columns read from the table when present (point_sources, gaia_pixel_positions):
+# a cache holding any of them must hold them as numbers (PyAutoReduce#119, finding 15).
+OPTIONAL_CACHE_COLUMNS = ("phot_g_mean_mag", "astrometric_params_solved", "astrometric_excess_noise_sig",
+                          "pmra", "pmdec", "pmra_error", "pmdec_error")
 GAIA_RELEASE = "DR3"
 # Slack on cone containment, degrees (~0.4 mas): float round-trip of the cache.
 _CONE_SLACK_DEG = 1.0e-7
@@ -170,6 +174,9 @@ def cache_problem(table, cone: Tuple[float, float, float]) -> Optional[str]:
     for name in REQUIRED_CACHE_COLUMNS:
         if name not in table.colnames:
             return f"cached Gaia table lacks the {name!r} column"
+    for name in REQUIRED_CACHE_COLUMNS + OPTIONAL_CACHE_COLUMNS:
+        if name not in table.colnames:
+            continue
         try:
             np.ma.asarray(table[name], dtype=float)
         except (TypeError, ValueError):
@@ -182,6 +189,8 @@ def cache_problem(table, cone: Tuple[float, float, float]) -> Optional[str]:
         cra, cdec, cr = (float(v) for v in cached)
     except (TypeError, ValueError):
         return "cached Gaia table records no query cone (meta cone_deg): coverage unknown"
+    if not (np.isfinite(cra) and np.isfinite(cdec) and -90.0 <= cdec <= 90.0 and np.isfinite(cr) and cr > 0):
+        return f"cached Gaia query cone ({cra}, {cdec}, r={cr}) is not a finite cone with a positive radius"
     ra, dec, radius = cone
     sep = float(_angular_sep_deg(cra, cdec, ra, dec))
     if sep + radius > cr + _CONE_SLACK_DEG:
@@ -572,8 +581,14 @@ def select_stars(
     protected = np.zeros(len(x), dtype=bool)
     gaia_record = {k: v for k, v in gaia_info.items() if k != "cone_deg"}
     if table is not None and len(table):
-        stars_rows = table[point_sources(table)]
-        gx, gy = gaia_pixel_positions(stars_rows, wcs, epoch)
+        try:
+            stars_rows = table[point_sources(table)]
+            gx, gy = gaia_pixel_positions(stars_rows, wcs, epoch)
+        except Exception as exc:  # noqa: BLE001 - an uninterpretable table: the no-Gaia route
+            table = None
+            gaia_record = {"source": None, "reason": f"Gaia table could not be interpreted "
+                                                     f"({type(exc).__name__}: {exc})"}
+    if table is not None and len(table):
         inside = np.isfinite(gx) & np.isfinite(gy) & (gx >= 0) & (gx < nx) & (gy >= 0) & (gy < ny)
         idx = np.flatnonzero(inside)
         covered = np.isfinite(sci[gy[idx].astype(int), gx[idx].astype(int)])

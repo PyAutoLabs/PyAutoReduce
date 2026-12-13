@@ -761,7 +761,6 @@ def _psf(ctx: _StageContext, sci, header, noise=None):
         # (build half); a star-poor field is exactly where this route is used,
         # so the star guard does not stop it.
         from .psf import fallback as fallback_mod
-        from .validation.star_validation import exposure_ok_bits
 
         psf, psf_full, psf_diag, native = fallback_mod.model_psf(
             ctx.exposures,
@@ -772,7 +771,8 @@ def _psf(ctx: _StageContext, sci, header, noise=None):
             cache_root=getattr(ctx.cache, "root", None),
             stars=stars,
             star_header=star_header,
-            ok_bits=exposure_ok_bits(adapter, ctx.record.get("drizzle"), len(ctx.exposures)),
+            # The focus fit applies the star-fit DQ policy to these (finding 2).
+            drizzle_record=ctx.record.get("drizzle"),
         )
         ctx.native_psf = native
         ctx.record["psf"] = {**star_pass_prov, **psf_diag, "star_selection": star_selection}
@@ -867,9 +867,14 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     weight_header = wht_cut_header.copy()
     # The weight is not in the data's units (inverse variance for IVM).
     weight_header.remove("BUNIT", ignore_missing=True)
+    # The backend's recorded weight type (finding 17); records from before it
+    # existed fall back to the AstroDrizzle keyword.
+    drizzle_rec = ctx.record["drizzle"]
+    weight_type = drizzle_rec.get("weight_type") or (drizzle_rec.get("drizzle_kwargs") or {}).get(
+        "final_wht_type") or "unknown"
     weight_header["WHTTYPE"] = (
-        str((ctx.record["drizzle"].get("drizzle_kwargs") or {}).get("final_wht_type", "unknown")),
-        "drizzle weight type (IVM = inverse variance)",
+        str(weight_type),
+        "combine weight (IVM inverse variance; INV_BKG_VAR inverse background variance)",
     )
     cutout_mod.write_fits(wht_cut, weight_header, out_dir / "weight.fits")
     # ...and the cutout-wide statistic still averages the lens away: a stripe
@@ -927,6 +932,29 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     )
 
 
+def _retire_stale_frames(ctx: _StageContext) -> None:
+    """
+    A run without frame products into a folder that holds an earlier run's
+    ``frames/`` (PyAutoReduce#119, finding 11): those frames are not
+    products of this reduction, so ``frames/`` is moved aside to
+    ``frames.stale-<UTC time>/`` (archived, never deleted) and the record
+    says where. The report then sees no frames, as the record declares.
+    """
+    import time
+
+    frames_dir = Path(ctx.out_dir) / "frames"
+    if not frames_dir.is_dir():
+        return
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    target = frames_dir.with_name(f"frames.stale-{stamp}")
+    n = 1
+    while target.exists():
+        target = frames_dir.with_name(f"frames.stale-{stamp}-{n}")
+        n += 1
+    frames_dir.rename(target)
+    ctx.record.setdefault("package", {})["stale_frames_moved_to"] = target.name
+
+
 def _package_frames(ctx: _StageContext) -> None:
     """
     Opt-in per-exposure frame products (roadmap "Per-exposure frame
@@ -935,6 +963,7 @@ def _package_frames(ctx: _StageContext) -> None:
     exist by then) and before eviction can delete the cached frames.
     """
     if not ctx.spec.frame_products:
+        _retire_stale_frames(ctx)
         return
     if ctx.adapter.observatory == "keck":
         # The ground path packages the pipeline's own prepared frames

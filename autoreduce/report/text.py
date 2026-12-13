@@ -265,6 +265,23 @@ def collect_warnings(record: Dict) -> List[str]:
 # Star-test headline numbers (shared with the sheet)
 
 
+def heldout_label(summary: Dict) -> str:
+    """
+    How to name the chi-squared test's stars, from its record: held out only
+    when ``held_out`` says the scored stars did not shape the PSF.
+    """
+    held = summary.get("held_out")
+    if held is True:
+        return "Held-out stars"
+    if held is False:
+        return "In-sample stars (the PSF was built from them)"
+    return "Test stars (held-out status not recorded)"
+
+
+def _is_chi2_headline(label: str) -> bool:
+    return "reduced chi-squared (bright half" in label
+
+
 def star_headline(validation: Optional[Dict]) -> Dict:
     """
     The phase-4 headline numbers, each with a label, from the validation
@@ -290,17 +307,24 @@ def star_headline(validation: Optional[Dict]) -> Dict:
     if summ:
         bright = (summ.get("chi2_nu_bright_half") or {}).get("median")
         allc = (summ.get("chi2_nu") or {}).get("median")
-        items.append(("Held-out stars, reduced chi-squared (bright half, median)", _fmt(bright)))
-        items.append(("Held-out stars, reduced chi-squared (all scored, median)", _fmt(allc)))
-        items.append(("Held-out stars scored", f"{summ.get('n_scored')} of {summ.get('n_heldout')} "
-                      f"({'held out' if summ.get('held_out') else 'not held out'})"))
+        # The label follows the record (PyAutoReduce#119, finding 9): only a
+        # route whose PSF never saw the scored stars calls them held out.
+        prefix = heldout_label(summ)
+        items.append((f"{prefix}, reduced chi-squared (bright half, median)", _fmt(bright)))
+        items.append((f"{prefix}, reduced chi-squared (all scored, median)", _fmt(allc)))
+        items.append((f"{prefix}: scored", f"{summ.get('n_scored')} of {summ.get('n_heldout')}"))
+        if summ.get("psf"):
+            items.append((f"{prefix}: PSF fitted", str(summ["psf"])))
         if summ.get("core_resid_flux_frac") is not None:
             items.append(("Core residual / star flux (median, r <= 2 px)", _pct(summ.get("core_resid_flux_frac"))))
     elif "skipped" in held:
         items.append(("Held-out stars", f"skipped: {held['skipped']}"))
-    alias = (v.get("aliasing") or {}).get("summary") or {}
+    alias_block = v.get("aliasing") or {}
+    alias = alias_block.get("summary") or {}
     common = alias.get("common") or {}
-    if common and "skipped" not in common:
+    if alias_block.get("skipped"):
+        items.append(("Aliasing test", f"skipped: {alias_block['skipped']}"))
+    elif common and "skipped" not in common:
         items.append(("Core RMS / peak, exposures (common stars, headline)",
                       _pct((common.get("exposures") or {}).get("core_rms_frac"))))
         items.append(("Core RMS / peak, drizzle (common stars, headline)",
@@ -312,9 +336,16 @@ def star_headline(validation: Optional[Dict]) -> Dict:
         if drz.get("core_rms_frac") is not None:
             items.append(("Core RMS / peak on the drizzle (drizzle side only)", _pct(drz.get("core_rms_frac"))))
             items.append(("Stars fitted on the drizzle", _fmt(drz.get("n_stars"))))
-    ratio = (v.get("native_vs_drizzled") or {}).get("summary") or {}
+        if common.get("skipped"):
+            items.append(("Aliasing test, exposure side", f"skipped: {common['skipped']}"))
+    ratio_block = v.get("native_vs_drizzled") or {}
+    ratio = ratio_block.get("summary") or {}
     if ratio.get("ratio_matched") is not None:
         items.append(("Drizzled / native residual, matched aperture (headline)", _fmt(ratio.get("ratio_matched"))))
+    elif ratio_block.get("skipped"):
+        items.append(("Drizzled / native residual test", f"skipped: {ratio_block['skipped']}"))
+    elif ratio.get("ratio_matched_skipped"):
+        items.append(("Drizzled / native residual, matched aperture", f"skipped: {ratio['ratio_matched_skipped']}"))
     ppf = (v.get("pixels_per_fwhm") or {})
     drz_ppf = (ppf.get("drizzled_kernel") or {}).get("pixels_per_fwhm")
     if drz_ppf is not None:
@@ -390,8 +421,8 @@ def _glance(record: Dict, differences: List[Tuple], warnings: List[str], headlin
         rows.append(("PSF route", psf_summary(psf)))
     if headline.get("items"):
         picked = [it for it in headline["items"]
-                  if it[0].startswith(("Held-out stars, reduced chi-squared (bright", "Core RMS / peak, drizzle",
-                                       "Core RMS / peak on the drizzle", "Drizzled / native"))]
+                  if _is_chi2_headline(it[0]) or it[0].startswith((
+                      "Core RMS / peak, drizzle", "Core RMS / peak on the drizzle", "Drizzled / native"))]
         rows.append(("PSF on stars", "; ".join(f"{k}: {v}" for k, v in (picked or headline["items"][:2]))))
     else:
         rows.append(("PSF on stars", f"star tests {headline.get('why', 'not recorded')}"))
@@ -523,15 +554,26 @@ def _noise_section(record: Dict) -> List[str]:
     lines.append(noise_summary(n) + ".")
     lines.append(f"Recipe: `{n.get('recipe')}`.")
     bs = n.get("blank_sky") or {}
+    mode = n.get("mode")
     if bs and "measurement_failed" not in bs:
         lines.append("")
-        lines.append(
-            f"k comes from {bs.get('n_blocks')} blank-sky blocks ({bs.get('sum_size_pix')} x {bs.get('sum_size_pix')} "
-            f"pixel sums, more than {_fmt(bs.get('exclude_radius_arcsec'))}\" from the lens). Drizzled pixels are "
-            "correlated, so single pixels scatter less than the noise map says; the map is right for sums of "
-            "pixels, which is what a model fit sees."
-        )
-        rows = [("k (background scale)", _fmt(bs.get("background_scale"))),
+        blocks = (f"{bs.get('n_blocks')} blank-sky blocks ({bs.get('sum_size_pix')} x {bs.get('sum_size_pix')} "
+                  f"pixel sums, more than {_fmt(bs.get('exclude_radius_arcsec'))}\" from the lens)")
+        if mode == "empirical":
+            # The only recipe that applies the blank-sky (correlation) calibration.
+            lines.append(
+                f"k comes from {blocks}. Drizzled pixels are correlated, so single pixels scatter less than "
+                "the noise map says; the map is right for sums of pixels, which is what a model fit sees."
+            )
+        else:
+            lines.append(
+                f"The noise map applies k = {_fmt(n.get('background_scale'))}. The blank-sky measurement on "
+                f"{blocks} is a diagnostic only: this recipe does not apply it."
+            )
+        # The applied factor (finding 10) and the measurement, never one shown as the other.
+        rows = [("k applied to the noise map", _fmt(n.get("background_scale"))),
+                ("k measured on blank sky" + ("" if mode == "empirical" else " (diagnostic, not applied)"),
+                 _fmt(bs.get("background_scale"))),
                 ("sky level subtracted from the source term", _fmt(n.get("source_sky_level"))),
                 ("single-pixel std on blank sky", _fmt(bs.get("pixel_std"))),
                 ("median 1/sqrt(weight)", _fmt(bs.get("median_inv_sqrt_weight"))),
@@ -600,6 +642,29 @@ def _stdpsf_lines(p: Dict) -> List[str]:
     return out
 
 
+def _validation_prose(v: Dict) -> str:
+    """What each test fits, from the record (finding 9): never claims more than it measured."""
+    summ = (v.get("heldout_chi2") or {}).get("summary") or {}
+    parts = ["Each test fits a PSF to real stars in the image and looks at what is left over; "
+             "a reduced chi-squared near 1 means the residual is at the noise level."]
+    psf = summ.get("psf")
+    if summ:
+        held = summ.get("held_out")
+        if held is True and psf and "rebuilt" in str(psf):
+            parts.append(f"The chi-squared test fits {psf} and scores the other half: it tests how this route "
+                         "builds a PSF, not the delivered kernel itself (built from all the stars).")
+        elif held is True:
+            parts.append(f"The chi-squared test fits {psf or 'the delivered kernel'} to stars that did not shape it.")
+        elif held is False:
+            parts.append(f"The chi-squared test fits {psf or 'the delivered kernel'} to stars it was built from: "
+                         "an in-sample score, not a held-out one.")
+        else:
+            parts.append("The record does not say whether the chi-squared stars were held out.")
+    parts.append("The aliasing and native-ratio tests fit the delivered kernel. "
+                 "The picture is in `reduction.png` (star stamps: data, model, residual).")
+    return " ".join(parts)
+
+
 def _validation_section(record: Dict, headline: Dict) -> List[str]:
     v = record.get("validation")
     lines = ["### Star tests: how good the PSF is on stars", ""]
@@ -610,9 +675,7 @@ def _validation_section(record: Dict, headline: Dict) -> List[str]:
             lines.append("To get them, reduce the dataset again with the current PyAutoReduce "
                          "(`validate_stars=True` is the default); `autoreduce.report(path)` then shows them.")
         return lines + [""]
-    lines.append("Each test fits the shipped PSF to real stars in the image and looks at what is left over. "
-                 "A reduced chi-squared near 1 means the residual is at the noise level. "
-                 "The picture is in `reduction.png` (star stamps: data, model, residual).")
+    lines.append(_validation_prose(v))
     lines.append("")
     lines += _table(("number", "value"), headline["items"])
     if v.get("star_reference"):
@@ -637,6 +700,9 @@ def _package_section(record: Dict) -> List[str]:
     bad = record.get("bad_pixel_policy") or {}
     if bad:
         lines.append(f"Isolated bad pixels masked (noise set very high): {_fmt(bad.get('n_masked_pixels', 0))}.")
+    if p.get("stale_frames_moved_to"):
+        lines.append(f"An earlier run's `frames/` was moved to `{p['stale_frames_moved_to']}/`: those frames are "
+                     "not products of this reduction.")
     return lines + [""]
 
 

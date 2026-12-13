@@ -27,12 +27,17 @@ focus levels). The route:
    it. An exposure with no usable star takes the median fitted focus of the
    others; with no usable star on any exposure the fixed-focus STDPSF of the
    same epoch is used instead, and the record says so.
-4. **Drizzle.** A unit point source is rendered at the mosaic pixel centre
-   nearest the target on blank copies of the exposures (SCI = the point,
-   ERR = 1, DQ kept with the cosmic-ray bit cleared) and drizzled with the
-   science run's own keywords (pixfrac, scale, kernel, rotation and grid) with
-   the cosmic-ray steps off (:func:`autoreduce.drizzle.combine.star_pass_kwargs_for`).
-   The output grid must equal the science grid. Because the point sits on a
+4. **Drizzle.** A point source of one common count rate is rendered at the
+   mosaic pixel centre nearest the target on blank copies of the exposures
+   (SCI = the point: rate x EXPTIME for electron-valued ACS/UVIS chips, the
+   rate itself for e-/s WFC3/IR chips; ERR, the MDRIZSKY sky record and DQ
+   kept, with the cosmic-ray bit cleared) and drizzled with the science run's
+   own keywords (pixfrac, scale, kernel, rotation and grid) with the
+   cosmic-ray steps and the sky step off
+   (:func:`autoreduce.drizzle.combine.star_pass_kwargs_for`, ``skysub=False``),
+   so every exposure enters with the weight it has in the science mosaic
+   (see :func:`drizzle_library_psf`). The output grid must equal the science
+   grid. Because the point sits on a
    pixel centre the cuts need no recentring: ``psf.fits`` and
    ``psf_full.fits`` are the centred cuts, each normalised to unit sum.
 
@@ -144,59 +149,182 @@ def _read_manifest(directory: Path) -> Dict:
     return {}
 
 
+def _write_manifest(directory: Path, manifest: Dict) -> None:
+    """Atomic: a unique temporary file, then ``os.replace`` (call under the lock)."""
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{MANIFEST_NAME}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(manifest, indent=2, sort_keys=True))
+        os.replace(tmp, directory / MANIFEST_NAME)
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+
+
+class _DirectoryLock:
+    """
+    An exclusive lock on ``<directory>/.stdpsf.lock`` (``fcntl.flock``) so
+    concurrent reductions sharing a library directory publish a file and
+    update the manifest one at a time. A no-op where ``fcntl`` is absent or
+    the lock file cannot be created (a read-only shared library directory).
+    """
+
+    def __init__(self, directory: Path):
+        self.path = Path(directory) / ".stdpsf.lock"
+        self.handle = None
+
+    def __enter__(self):
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - not POSIX
+            return self
+        try:
+            self.handle = open(self.path, "a")
+        except OSError:
+            return self
+        fcntl.flock(self.handle, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        if self.handle is not None:
+            import fcntl
+
+            fcntl.flock(self.handle, fcntl.LOCK_UN)
+            self.handle.close()
+        return False
+
+
 def _download(url: str, dest: Path, timeout: float = 120.0) -> None:
+    """Fetch ``url`` into ``dest``; a body shorter than its Content-Length is an error."""
     import urllib.request
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + ".part")
-    with urllib.request.urlopen(url, timeout=timeout) as response, open(part, "wb") as out:
+    with urllib.request.urlopen(url, timeout=timeout) as response, open(dest, "wb") as out:
         shutil.copyfileobj(response, out)
-    part.replace(dest)
+        expected = response.headers.get("Content-Length")
+    if expected is not None and dest.stat().st_size != int(expected):
+        raise OSError(f"truncated download: {dest.stat().st_size} of {expected} bytes")
+
+
+# Detector extent (pixels, x and y) of each library detector: the fiducial
+# grid of a genuine file lies inside it.
+_DETECTOR_EXTENT = {"WFC3IR": (1014, 1014), "WFC3UV": (4096, 4102), "ACSWFC": (4096, 4096)}
+
+
+def validate_library_file(path, file_name: str) -> Dict:
+    """
+    Read ``path`` as the library file ``file_name`` and check it is one: a
+    FITS STDPSF/STDPBF cube of the kind the name says (3-D fixed-focus,
+    4-D focus-diverse), finite, with a grid that fits the named detector (and
+    splits into two chips on two-chip detectors). Returns the library;
+    :class:`StdpsfLibraryError` otherwise (finding 7: an HTTP error page or a
+    truncated body is never published).
+    """
+    kind, det = file_name.split("_")[:2]
+    try:
+        library = read_library(path)
+    except StdpsfLibraryError:
+        raise
+    except Exception as err:  # noqa: BLE001 - any unreadable file is invalid
+        raise StdpsfLibraryError(f"{file_name}: not a readable FITS library file ({type(err).__name__}: {err})") from err
+    data = library["data"]
+    want_ndim = 4 if kind == "STDPBF" else 3
+    problems = []
+    if data.ndim != want_ndim:
+        problems.append(f"{data.ndim}-D cube, a {kind} is {want_ndim}-D")
+    elif kind == "STDPBF" and data.shape[0] < 2:
+        problems.append(f"{data.shape[0]} focus level(s)")
+    if data.shape[-1] != data.shape[-2] or data.shape[-1] < 5 * OVERSAMPLING:
+        problems.append(f"stamp shape {data.shape[-2:]}")
+    if not np.all(np.isfinite(data)):
+        problems.append("non-finite values")
+    extent = _DETECTOR_EXTENT.get(det)
+    if extent is not None:
+        if library["xgrid"].min() < -1 or library["xgrid"].max() > extent[0] + 1 or \
+                library["ygrid"].min() < -1 or library["ygrid"].max() > extent[1] + 1:
+            problems.append(f"grid outside the {det} detector")
+    if det in ("ACSWFC", "WFC3UV") and library["ny_grid"] % 2:
+        problems.append(f"{library['ny_grid']} grid rows cannot split into two chips")
+    if problems:
+        raise StdpsfLibraryError(f"{file_name}: not a valid {kind} {det} library file: {'; '.join(problems)}")
+    return library
 
 
 def obtain_library_file(file_name: str, directory: Path, downloader: Callable = None) -> Tuple[Path, Dict]:
     """
     The library file's local path and its record (file name, sha256, where it
     came from). Downloads it once into ``directory`` when absent, unless
-    offline. A checksum recorded at download that no longer matches is an
-    error (a truncated or replaced file), never ignored.
+    offline.
+
+    The download goes to a unique temporary file, is validated
+    (:func:`validate_library_file`) and only then published under its name
+    (``os.replace``), with its checksum added to the manifest; both happen
+    under a directory lock, the manifest reread under the lock and replaced
+    atomically, so concurrent reductions never lose each other's entries
+    (PyAutoReduce#119, finding 7). A cached file that is not a valid library
+    file is moved aside to ``<name>.invalid`` and fetched again. A valid file
+    whose checksum no longer matches the one recorded at download is an
+    error (a replaced file), never ignored.
     """
+    import uuid
+
     directory = Path(directory)
     path = directory / file_name
-    manifest = _read_manifest(directory)
     url = library_url(file_name)
     how = (f"download {file_name} from {url} into {directory}, or point {ENV_DIR} at a "
            "directory that holds it, or choose psf_backend='epsf' (the PSF from the "
            "field's own stars) on the TargetSpec")
     source = "local"
-    if not path.exists():
-        if _offline():
-            raise StdpsfLibraryError(
-                f"STScI library PSF file {file_name} is not in {directory} and "
-                f"AUTOREDUCE_OFFLINE is set, so it cannot be downloaded: {how}"
-            )
-        try:
-            (downloader or _download)(url, path)
-        except Exception as err:  # noqa: BLE001 - re-raised with the remedy
-            raise StdpsfLibraryError(
-                f"STScI library PSF file {file_name} is not in {directory} and the "
-                f"download from {url} failed ({type(err).__name__}: {err}): {how}"
-            ) from err
-        source = url
-        digest = sha256(path)
-        manifest[file_name] = {"url": url, "sha256": digest}
-        try:
-            (directory / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True))
-        except OSError:
-            pass
-    else:
-        digest = sha256(path)
-        known = (manifest.get(file_name) or {}).get("sha256")
-        if known and known != digest:
-            raise StdpsfLibraryError(
-                f"{path} does not match the checksum recorded when it was downloaded "
-                f"({digest} != {known}); delete it to download it again, or: {how}"
-            )
+    if not directory.exists() and not _offline():
+        directory.mkdir(parents=True, exist_ok=True)
+    with _DirectoryLock(directory):
+        manifest = _read_manifest(directory)
+        if path.exists():
+            try:
+                validate_library_file(path, file_name)
+            except StdpsfLibraryError as err:
+                quarantined = path.with_name(path.name + ".invalid")
+                os.replace(path, quarantined)
+                manifest.pop(file_name, None)
+                _write_manifest(directory, manifest)
+                if _offline():
+                    raise StdpsfLibraryError(
+                        f"the cached {path} is not a valid library file ({err}); it was moved to "
+                        f"{quarantined.name}, and AUTOREDUCE_OFFLINE is set so it cannot be "
+                        f"downloaded again: {how}"
+                    ) from err
+        if not path.exists():
+            if _offline():
+                raise StdpsfLibraryError(
+                    f"STScI library PSF file {file_name} is not in {directory} and "
+                    f"AUTOREDUCE_OFFLINE is set, so it cannot be downloaded: {how}"
+                )
+            tmp = directory / f".{file_name}.{uuid.uuid4().hex}.part"
+            try:
+                (downloader or _download)(url, tmp)
+                validate_library_file(tmp, file_name)
+                os.replace(tmp, path)
+            except Exception as err:  # noqa: BLE001 - re-raised with the remedy
+                raise StdpsfLibraryError(
+                    f"STScI library PSF file {file_name} is not in {directory} and the "
+                    f"download from {url} failed ({type(err).__name__}: {err}): {how}"
+                ) from err
+            finally:
+                tmp.unlink(missing_ok=True)
+            source = url
+            digest = sha256(path)
+            manifest = _read_manifest(directory)
+            manifest[file_name] = {"url": url, "sha256": digest}
+            _write_manifest(directory, manifest)
+        else:
+            digest = sha256(path)
+            known = (manifest.get(file_name) or {}).get("sha256")
+            if known and known != digest:
+                raise StdpsfLibraryError(
+                    f"{path} does not match the checksum recorded when it was downloaded "
+                    f"({digest} != {known}); delete it to download it again, or: {how}"
+                )
     return path, {"file": file_name, "sha256": digest, "directory": str(directory),
                   "source": source, "url": url}
 
@@ -389,8 +517,12 @@ def fit_focus(stamps: Sequence[Dict], level_models: Callable[[int], Dict[int, ob
     chi_ref, a, b, w = min(refine)
     if w == 0.0:
         b = a
-    dof = int(sum(int(s["good"].sum()) for s in stamps) - 4 * len(stamps))
-    return {"n_stars": len(stamps), "fitted": True, "dof": dof,
+    # Degrees of freedom: a fixed focus level fits flux, x, y and sky per star;
+    # the optimised focus also chose one shared focus parameter from the same
+    # stamps (PyAutoReduce#119, finding 19).
+    dof_fixed = int(sum(int(s["good"].sum()) for s in stamps) - 4 * len(stamps))
+    return {"n_stars": len(stamps), "fitted": True,
+            "dof_fixed_level": dof_fixed, "dof_fitted_focus": dof_fixed - 1,
             "chi2_by_level": [float(c) for c in chi], "best_level": best,
             "blend": {"a": int(a), "b": int(b), "w": round(float(w), 4), "chi2": float(chi_ref)},
             "focus_level": float(a + w * (b - a))}
@@ -444,27 +576,134 @@ def check_full_frame(exposures, n_chips: int) -> None:
                     )
 
 
-def _check_same_grid(psf_header, sci_header) -> None:
-    same = (
-        (psf_header["NAXIS2"], psf_header["NAXIS1"]) == (sci_header["NAXIS2"], sci_header["NAXIS1"])
-        and np.allclose([psf_header["CRVAL1"], psf_header["CRVAL2"]],
-                        [sci_header["CRVAL1"], sci_header["CRVAL2"]], atol=1e-9)
-        and np.allclose([psf_header["CRPIX1"], psf_header["CRPIX2"]],
-                        [sci_header["CRPIX1"], sci_header["CRPIX2"]], atol=1e-6)
-    )
-    if not same:
+# The largest offset (output pixels) between where the science and the
+# library-PSF mosaic WCS put the same sky position.
+SAME_GRID_TOL_PX = 0.01
+
+
+def _check_same_grid(psf_header, sci_header, radec=None, tol_px: float = SAME_GRID_TOL_PX) -> float:
+    """
+    The library-PSF mosaic must be on the science grid: the same shape, and
+    the same celestial transform (CD/PC matrix, scale, axis direction,
+    projection and reference point), checked by sending the science grid's
+    centre, corners and the target through the science WCS to the sky and
+    back through the PSF mosaic's WCS (PyAutoReduce#119, finding 4). Returns
+    the largest offset in pixels; above ``tol_px`` is an error.
+    """
+    import warnings
+
+    from astropy.wcs import WCS, FITSFixedWarning
+
+    shape_psf = (int(psf_header["NAXIS2"]), int(psf_header["NAXIS1"]))
+    shape_sci = (int(sci_header["NAXIS2"]), int(sci_header["NAXIS1"]))
+    offset = np.inf
+    if shape_psf == shape_sci:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FITSFixedWarning)
+            w_sci, w_psf = WCS(sci_header).celestial, WCS(psf_header).celestial
+        ny, nx = shape_sci
+        px = np.array([(nx - 1) / 2.0, 0.0, nx - 1.0, 0.0, nx - 1.0])
+        py = np.array([(ny - 1) / 2.0, 0.0, 0.0, ny - 1.0, ny - 1.0])
+        if radec is not None:
+            tx, ty = (float(v) for v in w_sci.world_to_pixel_values(float(radec[0]), float(radec[1])))
+            px, py = np.append(px, tx), np.append(py, ty)
+        ra, dec = w_sci.pixel_to_world_values(px, py)
+        qx, qy = w_psf.world_to_pixel_values(ra, dec)
+        d = np.hypot(np.asarray(qx) - px, np.asarray(qy) - py)
+        offset = float(np.max(d)) if np.all(np.isfinite(d)) else np.inf
+    if not offset <= tol_px:
         raise RuntimeError(
             "the drizzled library PSF landed on a different output grid from the science "
-            "mosaic; its pixel positions would not match the data"
+            f"mosaic (shapes {shape_psf} vs {shape_sci}, largest offset {offset:.3g} px > {tol_px} px); "
+            "its pixel positions would not match the data"
         )
+    return offset
+
+
+def _set_ivm_sky(copies, skymethod: str) -> Dict[Tuple[str, int], Optional[float]]:
+    """
+    Write into each copy's SCI headers the MDRIZSKY the science IVM used
+    (see :func:`drizzle_library_psf`): the minimum over all chips for a
+    ``globalmin`` sky method, each chip's own value otherwise. A chip without
+    MDRIZSKY keeps none (drizzlepac then uses 0, as the science run would
+    have). Returns ``{(file, extver): sky}``.
+    """
+    from astropy.io import fits
+
+    skies = {}
+    for path in copies:
+        with fits.open(path) as hdul:
+            for h in hdul:
+                if h.name == "SCI":
+                    v = h.header.get("MDRIZSKY")
+                    skies[(Path(path).name, int(h.ver))] = None if v is None else float(v)
+    known = [v for v in skies.values() if v is not None and np.isfinite(v)]
+    if "globalmin" in skymethod.lower() and known:
+        common = float(min(known))
+        skies = {k: common for k in skies}
+        for path in copies:
+            with fits.open(path, mode="update") as hdul:
+                for h in hdul:
+                    if h.name == "SCI":
+                        h.header["MDRIZSKY"] = (common, "science IVM sky (global minimum)")
+    return skies
+
+
+# The common count rate (e-/s) of the rendered point. Its value is irrelevant
+# (the cut is renormalised); what matters is that every exposure sees the same
+# rate, as a real star's is.
+INJECT_RATE = 1.0e3
+
+
+def _electron_valued(sci_header) -> bool:
+    """ACS/WFC and WFC3/UVIS calibrated SCI arrays are electrons; WFC3/IR is e-/s."""
+    return str(sci_header.get("BUNIT", "")).strip().upper() == "ELECTRONS"
 
 
 def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callable, radec, work_dir,
                         drizzle_fn: Callable = None):
     """
-    Render a unit point at ``radec`` on blank copies of ``exposures`` with
+    Render a point at ``radec`` on blank copies of ``exposures`` with
     ``models_for(file name, extver)`` and drizzle them with the science
-    keywords, CR steps off. Returns ``(mosaic, frame records, kwargs)``.
+    keywords, CR and sky steps off. Returns ``(mosaic, frame records, kwargs,
+    largest grid offset in pixels)``.
+
+    **Exposure weighting (PyAutoReduce#119, second Astra review, finding 1).**
+    The kernel must weight each exposure as the science mosaic does, or a
+    short and a long exposure with different focus or sub-pixel phase blend
+    in the wrong proportions (renormalising the cut cancels only a factor
+    common to all exposures). Two things set an exposure's share of
+    AstroDrizzle's ``final_units="cps"`` weighted mean:
+
+    - *The value it contributes.* A real star has one count rate. AstroDrizzle
+      divides electron-valued SCI (ACS, UVIS) by EXPTIME and takes e-/s SCI
+      (IR) as it is, so the point is injected as ``INJECT_RATE x EXPTIME``
+      electrons on ACS/UVIS chips and ``INJECT_RATE`` e-/s on IR chips.
+    - *Its weight.* With ``final_wht_type="IVM"`` and no user IVM files,
+      drizzlepac (``imageObject.buildIVMmask``, checked in 3.x) does **not**
+      read the ERR array. It builds ``IVM = flat**2 / (dark + sky * flat +
+      readnoise**2)`` from the flat-field reference file named in the header,
+      the header dark current and read noise, and ``sky = subtractedSky``
+      (the MDRIZSKY the sky step subtracted; times the exposure time for e-/s
+      data); masks it with the DQ bits; and scales it by
+      ``wt_scl = EXPTIME**2 / scale**4``.
+
+      Which sky? Measured on slacs0946+1006 F814W (PyAutoReduce#119 witness,
+      drizzlepac 3.x, probing ``buildIVMmask``): with ``skymethod=
+      "globalmin+match"`` the science IVM uses the *global minimum* sky
+      (the same value on every chip and exposure), not the per-exposure
+      matched MDRIZSKY that ends up in the headers; with the sky step off
+      drizzlepac uses each chip's header MDRIZSKY. A blank frame's sky step
+      would measure ~0 and over-weight bright-sky exposures, so the sky step
+      is off (``skysub=False``, nothing is subtracted from the blank SCI) and
+      every copy's MDRIZSKY is set to the sky the science IVM used: the
+      minimum MDRIZSKY over the exposures for a ``globalmin`` sky method
+      (the matched minimum-sky image carries the global value), the chip's
+      own MDRIZSKY otherwise. With that, the library-PSF drizzle's weight map
+      equals the science weight map except at CR-masked pixels. The copies
+      keep their other headers (flat, dark, read noise, EXPTIME) and ERR, so
+      an ``ERR`` weight type would match too. The CR bit is cleared and
+      treated as good (the star pass's rule).
     """
     import warnings
 
@@ -474,7 +713,9 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     from ..drizzle import combine as combine_mod
     from ..drizzle._common import chdir_scratch
 
-    work_dir = Path(work_dir)
+    # Absolute paths before chdir_scratch: AstroDrizzle runs inside the drizzle
+    # directory, where a relative work_dir points somewhere else (finding 6).
+    work_dir = Path(os.path.abspath(work_dir))
     frames_dir, drz_dir = work_dir / "frames", work_dir / "drizzle"
     for d in (frames_dir, drz_dir):
         if d.exists():
@@ -486,24 +727,39 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
         shutil.copy2(src, dst)
         with fits.open(dst, mode="update") as hdul, warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
+            exptime = hdul[0].header.get("EXPTIME")
             for hdu in [h for h in hdul if h.name == "SCI"]:
                 ext = int(hdu.ver)
                 w = WCS(hdu.header, fobj=hdul)
                 x, y = (float(v) for v in w.all_world2pix(np.asarray([radec], dtype=float), 0)[0])
                 img, total = render_point(models_for(dst.name, ext), hdu.data.shape, x, y)
-                # Electrons (ACS, UVIS) or e-/s (IR): the scale is irrelevant
-                # (the cut is renormalised); it only keeps the values well clear of zero.
-                inject = 1.0e6 if "ELECTRONS" == str(hdu.header.get("BUNIT", "")).upper() else 1.0e3
+                if _electron_valued(hdu.header):
+                    if exptime is None or not float(exptime) > 0:
+                        raise RuntimeError(
+                            f"{dst.name}: electron-valued SCI without a positive EXPTIME; the "
+                            "library PSF cannot be weighted like the science exposure")
+                    inject = INJECT_RATE * float(exptime)
+                else:
+                    inject = INJECT_RATE
                 hdu.data = (img * inject).astype(np.float32)
-                hdul["ERR", ext].data = np.ones_like(hdul["ERR", ext].data)
                 dq = hdul["DQ", ext].data
                 hdul["DQ", ext].data = (dq & ~np.int64(CR_BIT)).astype(dq.dtype)
                 if total > 0:
-                    records.append({"file": dst.name, "extver": ext, "x": x, "y": y, "rendered_sum": total})
+                    sky = hdu.header.get("MDRIZSKY")
+                    records.append({"file": dst.name, "extver": ext, "x": x, "y": y, "rendered_sum": total,
+                                    "exptime": None if exptime is None else float(exptime),
+                                    "injected": float(inject),
+                                    "mdrizsky": None if sky is None else float(sky)})
         copies.append(dst)
     if not records:
         raise RuntimeError("the target falls on no exposure chip; no library PSF can be rendered")
     kwargs = combine_mod.star_pass_kwargs_for(spec, adapter, len(copies))
+    # The IVM sky term is the sky the science IVM used; a blank frame's sky is
+    # never re-measured (see the docstring).
+    kwargs["skysub"] = False
+    ivm_sky = _set_ivm_sky(copies, str(kwargs.get("skymethod", "localmin")))
+    for rec in records:
+        rec["ivm_sky"] = ivm_sky.get((rec["file"], rec["extver"]))
     output_name = f"{spec.name}_stdpsf".lower()
     if drizzle_fn is None:
         from drizzlepac import astrodrizzle
@@ -517,8 +773,8 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     with fits.open(hits[0]) as hdul:
         mosaic = np.nan_to_num(np.asarray(hdul[0].data, dtype=float))
         psf_header = hdul[0].header.copy()
-    _check_same_grid(psf_header, sci_header)
-    return mosaic, records, {k: kwargs[k] for k in sorted(kwargs)}
+    grid_offset = _check_same_grid(psf_header, sci_header, radec)
+    return mosaic, records, {k: kwargs[k] for k in sorted(kwargs)}, grid_offset
 
 
 def _cut(mosaic: np.ndarray, cx: int, cy: int, shape: Tuple[int, int]) -> np.ndarray:
@@ -553,7 +809,7 @@ def build_stdpsf(
     cache_root=None,
     stars=None,
     star_header=None,
-    ok_bits: int = 0,
+    drizzle_record: Optional[Dict] = None,
     drizzle_fn: Callable = None,
     downloader: Callable = None,
 ):
@@ -562,10 +818,19 @@ def build_stdpsf(
     ``(psf, psf_full, record, native)`` where ``native`` is
     ``{"models": {chip name: model at the target}, "fwhm_models": {...}}``
     for the exposure-side star tests.
+
+    ``drizzle_record`` is the science combine's provenance (its
+    ``drizzle_kwargs.final_bits``). The ACS focus fit reads star stamps with
+    the star-fit DQ policy
+    (:func:`autoreduce.validation.star_validation.star_fit_dq_policy`: the
+    science good bits minus saturation and unusable-core bits), never the
+    science drizzle's own bits, which accept saturated pixels (PyAutoReduce#119,
+    finding 2). Both are recorded.
     """
     from astropy.wcs import WCS
 
     from ..package.frames import unique_exposure_identities
+    from ..validation.star_validation import star_fit_dq_policy
     from ..validation.star_tests import heldout_split
     from .epsf import fit_moffat_fwhm
 
@@ -597,6 +862,7 @@ def build_stdpsf(
                 level_cache[i] = {e: chip_model(library["data"][i], library, e, n_chips) for e in range(1, n_chips + 1)}
             return level_cache[i]
 
+        dq_policy = star_fit_dq_policy(adapter, drizzle_record, len(exposures))
         radec_build = np.zeros((0, 2))
         n_build = 0
         if stars is not None and len(stars) > 0:
@@ -607,12 +873,16 @@ def build_stdpsf(
             wcs = WCS(star_header if star_header is not None else header)
             radec_build = np.asarray(wcs.pixel_to_world_values(xs[idx_a], ys[idx_a]), dtype=float).T
         for path in exposures:
-            stamps = exposure_star_stamps(path, radec_build, ok_bits)
+            stamps = exposure_star_stamps(path, radec_build, dq_policy["ok_bits"])
             per_exposure[path.name] = fit_focus(stamps, level_models, n_levels)
         fitted = [r["focus_level"] for r in per_exposure.values() if r.get("fitted")]
         record["focus"] = {
             "stars": "the build half of the route-A star list (star_tests.heldout_split); the held-out half is not used",
-            "n_build_stars": int(n_build), "ok_bits": int(ok_bits),
+            "n_build_stars": int(n_build), "ok_bits": int(dq_policy["ok_bits"]),
+            "dq_policy": {"star_fit_ok_bits": int(dq_policy["ok_bits"]),
+                          "science_final_bits": int(dq_policy["science_final_bits"]),
+                          "always_bad_bits": int(dq_policy["always_bad_bits"]),
+                          "rule": dq_policy["rule"]},
             "stamp": f"{2 * FOCUS_STAMP_HALF + 1} x {2 * FOCUS_STAMP_HALF + 1} native pixels",
             "peak_range_e": list(FOCUS_PEAK_RANGE_E),
         }
@@ -622,9 +892,12 @@ def build_stdpsf(
                 if r.get("fitted"):
                     b = r["blend"]
                 else:
+                    # The kernel is built from the quantised blend, so the
+                    # recorded focus is the blend's, the median kept beside it.
                     b = blend_from_level(median_level, n_levels)
                     r.update(assigned="median fitted focus of the other exposures", blend=b,
-                             focus_level=median_level)
+                             focus_level=float(b["a"] + b["w"] * (b["b"] - b["a"])),
+                             median_fitted_focus=median_level)
                 cube_for[name] = blend_cube(library, b["a"], b["b"], b["w"])
             record["focus"]["route"] = "fitted per exposure"
         else:
@@ -653,7 +926,7 @@ def build_stdpsf(
     px, py = (float(v) for v in sci_wcs.world_to_pixel_values(spec.ra, spec.dec))
     cx, cy = int(round(px)), int(round(py))
     ra_c, dec_c = (float(v) for v in sci_wcs.pixel_to_world_values(cx, cy))
-    mosaic, frames, kwargs = drizzle_library_psf(
+    mosaic, frames, kwargs, grid_offset = drizzle_library_psf(
         exposures, spec, adapter, header, models_for, (ra_c, dec_c), Path(work_dir), drizzle_fn=drizzle_fn)
     psf = _cut(mosaic, cx, cy, spec.psf_shape)
     psf_full = _cut(mosaic, cx, cy, spec.psf_full_shape)
@@ -663,7 +936,8 @@ def build_stdpsf(
     for fr in frames:
         r = per_exposure.get(fr["file"])
         if r is not None:
-            fr["focus"] = {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "assigned") if r.get(k) is not None}
+            fr["focus"] = {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "assigned", "median_fitted_focus")
+                           if r.get(k) is not None}
 
     # Native models for every chip, keyed like the star tests' exposure images:
     # the grid interpolates to each star's own detector position. The native
@@ -683,13 +957,15 @@ def build_stdpsf(
         "psf_radec": [ra_c, dec_c],
         "target_pixel_float": [px, py],
         "frames": frames,
-        "focus_per_exposure": {n: {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "dof", "best_level",
-                                                           "chi2_by_level", "assigned") if r.get(k) is not None}
+        "focus_per_exposure": {n: {k: r.get(k) for k in ("focus_level", "blend", "n_stars", "dof_fixed_level",
+                                                           "dof_fitted_focus", "best_level", "chi2_by_level",
+                                                           "assigned", "median_fitted_focus") if r.get(k) is not None}
                                for n, r in per_exposure.items()},
         "drizzle_kwargs": kwargs,
         "dials": {"final_scale": kwargs.get("final_scale"), "final_pixfrac": kwargs.get("final_pixfrac"),
                   "final_kernel": kwargs.get("final_kernel"), "final_rot": kwargs.get("final_rot")},
         "same_grid_as_science": True,
+        "grid_max_offset_px": grid_offset,
         "centroid_offset_px_yx": [float((psf_full * yy).sum() - hy), float((psf_full * xx).sum() - hx)],
         "frac_psf_in_full": float(_cut(mosaic, cx, cy, spec.psf_full_shape)[
             hy - pshape[0] // 2: hy + pshape[0] // 2 + 1, hx - pshape[1] // 2: hx + pshape[1] // 2 + 1].sum()),

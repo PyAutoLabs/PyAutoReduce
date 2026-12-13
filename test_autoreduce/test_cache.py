@@ -89,6 +89,18 @@ class TestEviction:
         (refs / "flat.fits").write_bytes(b"x" * 10_000)
         assert cache.size_bytes() == 0
 
+    def test_stdpsf_library_excluded_from_size(self, tmp_path):
+        """Finding 16: the shared library PSF files are not evictable exposure payload."""
+        from autoreduce.acquire import cache as cache_mod
+        from autoreduce.psf import stdpsf
+
+        assert cache_mod.STDPSF_LIBRARY_DIRNAME == stdpsf.DEFAULT_SUBDIR
+        cache = ExposureCache(tmp_path, size_cap_bytes=1000)
+        lib = cache.root / stdpsf.DEFAULT_SUBDIR
+        lib.mkdir()
+        (lib / "STDPBF_ACSWFC_F814W_SM4.fits").write_bytes(b"x" * 10_000)
+        assert cache.size_bytes() == 0
+
 
 class TestUsabilityScreen:
     def _exposure(self, tmp_path, name, exptime):

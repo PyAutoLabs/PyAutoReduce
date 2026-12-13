@@ -9,6 +9,7 @@ per-chip grid evaluation, pixel-centred placement, the cuts and the record.
 """
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -16,6 +17,9 @@ import pytest
 from autoreduce import instruments
 from autoreduce.psf import stdpsf
 from autoreduce.target import TargetSpec
+
+# Captured at import, before conftest's autouse guard replaces it.
+_REAL_DOWNLOAD = stdpsf._download
 
 SCALE = 0.128
 SHAPE = (1014, 1014)
@@ -65,33 +69,55 @@ def _wcs_header():
     return h
 
 
-def _write_exposure(path):
+def _write_exposure(path, exptime=500.0, bunit="ELECTRONS/S", mdrizsky=None, rootname="ia1l00aaq"):
     from astropy.io import fits
 
     primary = fits.PrimaryHDU()
-    primary.header["ROOTNAME"] = "ia1l00aaq"
+    primary.header["ROOTNAME"] = rootname
     primary.header["EXPSTART"] = 55174.0
+    primary.header["EXPTIME"] = exptime
     sci_h = _wcs_header()
-    sci_h["BUNIT"] = "ELECTRONS/S"
+    sci_h["BUNIT"] = bunit
+    if mdrizsky is not None:
+        sci_h["MDRIZSKY"] = mdrizsky
     hdus = [primary,
             fits.ImageHDU(np.zeros(SHAPE, np.float32), header=sci_h, name="SCI", ver=1),
-            fits.ImageHDU(np.ones(SHAPE, np.float32), name="ERR", ver=1),
+            fits.ImageHDU(np.full(SHAPE, 7.0, np.float32), name="ERR", ver=1),
             fits.ImageHDU(np.full(SHAPE, 4096, np.int16), name="DQ", ver=1)]
     fits.HDUList(hdus).writeto(path)
     return path
 
 
+READ_NOISE = 5.0
+
+
 def _identity_drizzle(input, output, **kwargs):
-    """Equal scale, pixfrac 1 on the exposure's own grid: the drizzle is the sum of the inputs."""
+    """
+    A stand-in for AstroDrizzle at equal scale, pixfrac 1 on the exposure's own
+    grid: the ``final_units="cps"`` IVM-weighted mean of the inputs, built as
+    drizzlepac builds it (``imageObject.buildIVMmask``): count rate = SCI /
+    EXPTIME for electron-valued SCI, SCI for e-/s; weight = EXPTIME**2 /
+    (sky + readnoise**2) with flat = 1 and no dark, where the sky is the
+    chip's MDRIZSKY when ``skysub=False`` and what the sky step measures on
+    the (blank) frame, ~0, otherwise.
+    """
     from astropy.io import fits
 
-    total, header = None, None
+    num = den = header = None
     for p in input:
         with fits.open(p) as hdul:
             data = np.asarray(hdul["SCI", 1].data, dtype=float)
             header = hdul["SCI", 1].header.copy()
-        total = data if total is None else total + data
-    fits.PrimaryHDU(total.astype(np.float32), header=header).writeto(f"{output}_drz_sci.fits")
+            exptime = float(hdul[0].header["EXPTIME"])
+        electrons = header.get("BUNIT", "").upper() == "ELECTRONS"
+        rate = data / exptime if electrons else data
+        sky = float(header.get("MDRIZSKY", 0.0)) if kwargs.get("skysub", True) is False else 0.0
+        if not electrons:
+            sky *= exptime
+        w = exptime ** 2 / (sky + READ_NOISE ** 2)
+        num = w * rate if num is None else num + w * rate
+        den = w if den is None else den + w
+    fits.PrimaryHDU((num / den).astype(np.float32), header=header).writeto(f"{output}_drz_sci.fits")
 
 
 @pytest.fixture
@@ -149,6 +175,7 @@ class TestDrizzledGrid:
             assert k in record["dials"]
         assert record["drizzle_kwargs"]["driz_cr"] is False
         assert record["same_grid_as_science"] is True
+        assert record["grid_max_offset_px"] < 1e-6
         assert "focus_per_exposure" not in record  # WFC3/IR: no focus fit
         json.dumps(record)  # reduction.json-serialisable
         # The native per-chip model for the exposure-side star tests.
@@ -163,6 +190,94 @@ class TestDrizzledGrid:
         assert (fits.getdata(exposure, ("DQ", 1)) == 4096).all()  # the input is never written
         copy = tmp_path / "work" / "frames" / exposure.name
         assert (fits.getdata(copy, ("DQ", 1)) == 0).all()
+
+    def test_unequal_exposures_weighted_as_the_science_drizzle(self, tmp_path):
+        """
+        PyAutoReduce#119 (second Astra review, finding 1): a 100 s and a 1000 s
+        electron-valued exposure with different PSFs and skies give the kernel
+        the science mosaic's IVM-weighted mean of their PSFs, not a mix that
+        over-weights the short exposure (a common injected count) or uses a
+        re-measured blank-frame sky. With skymethod globalmin+match the science
+        IVM sky is the global minimum on every exposure (drizzlepac, measured).
+        """
+        from astropy.wcs import WCS
+
+        t = {"a_flt.fits": 100.0, "b_flt.fits": 1000.0}
+        sky = {"a_flt.fits": 60.0, "b_flt.fits": 600.0}  # electrons: sky grows with exposure time
+        sigma = {"a_flt.fits": 1.0, "b_flt.fits": 1.8}
+        paths = [_write_exposure(tmp_path / n, exptime=t[n], bunit="ELECTRONS", mdrizsky=sky[n],
+                                 rootname=n[:1]) for n in t]
+        lib = {"xgrid": np.array([0, 507, 1014]), "ygrid": np.array([0, 507, 1014])}
+        models = {n: stdpsf.chip_model(np.repeat(_gaussian_epsf(sigma[n])[None], 9, axis=0), lib, 1, 1)
+                  for n in t}
+        spec = TargetSpec(name="synth", ra=CRVAL[0], dec=CRVAL[1], instrument="wfc3_ir", filter_name="F160W",
+                          final_scale=SCALE, final_pixfrac=1.0)
+        cx, cy = 600, 400
+        radec = tuple(float(v) for v in WCS(_wcs_header()).pixel_to_world_values(cx, cy))
+        mosaic, records, kwargs, _offset = stdpsf.drizzle_library_psf(
+            paths, spec, instruments.get("wfc3_ir"), _wcs_header(), lambda name, ext: models[name], radec,
+            tmp_path / "work", drizzle_fn=_identity_drizzle)
+        kernel = stdpsf._cut(mosaic, cx, cy, (41, 41))
+
+        r = np.arange(41) - 20
+        yy, xx = np.meshgrid(r, r, indexing="ij")
+        ivm_sky = min(sky.values())
+        w = {n: t[n] ** 2 / (ivm_sky + READ_NOISE ** 2) for n in t}
+        expected = sum(w[n] * np.exp(-(xx ** 2 + yy ** 2) / (2 * sigma[n] ** 2)) / (2 * np.pi * sigma[n] ** 2)
+                       for n in t) / sum(w.values())
+        expected /= expected.sum()
+        assert np.abs(kernel - expected).max() < 1e-4 * expected.max()
+        assert kwargs["skysub"] is False
+        injected = {rec["file"]: rec["injected"] for rec in records}
+        assert injected["b_flt.fits"] == pytest.approx(10 * injected["a_flt.fits"])
+        assert {rec["file"]: rec["mdrizsky"] for rec in records} == sky
+        assert {rec["ivm_sky"] for rec in records} == {ivm_sky}
+        # ERR is kept: the ERR weight type would match the science weights too.
+        from astropy.io import fits
+        assert (fits.getdata(tmp_path / "work" / "frames" / "a_flt.fits", ("ERR", 1)) == 7.0).all()
+
+    @pytest.mark.parametrize("skymethod, expected", [("globalmin+match", {60.0}), ("localmin", {60.0, 600.0})])
+    def test_ivm_sky_follows_the_sky_method(self, tmp_path, skymethod, expected):
+        from astropy.io import fits
+
+        paths = [_write_exposure(tmp_path / f"{n}_flt.fits", mdrizsky=v, rootname=n)
+                 for n, v in (("a", 60.0), ("b", 600.0))]
+        skies = stdpsf._set_ivm_sky(paths, skymethod)
+        assert set(skies.values()) == expected
+        assert {fits.getheader(p, ("SCI", 1))["MDRIZSKY"] for p in paths} == expected
+
+    def test_relative_work_dir(self, ir_setup, monkeypatch):
+        """Finding 6: a relative work_dir still finds its copies after the chdir into the drizzle dir."""
+        spec, exposure, tmp_path = ir_setup
+        monkeypatch.chdir(tmp_path)
+        seen = []
+
+        def drizzle(input, output, **kwargs):
+            seen.extend(input)
+            _identity_drizzle(input, output, **kwargs)
+
+        psf, *_ = stdpsf.build_stdpsf(
+            [exposure.relative_to(tmp_path)], spec, instruments.get("wfc3_ir"), _wcs_header(),
+            "output/synth/work/stdpsf", cache_root=tmp_path / "cache", drizzle_fn=drizzle)
+        assert psf.sum() == pytest.approx(1.0)
+        assert all(Path(p).is_absolute() and Path(p).exists() for p in seen)
+
+    @pytest.mark.parametrize("change", ["rotated", "crval", "scale"])
+    def test_full_transform_mismatch_is_an_error(self, change):
+        """Finding 4: same shape, CRVAL and CRPIX is not enough; rtol is never implicit."""
+        sci = _wcs_header()
+        other = _wcs_header()
+        if change == "rotated":
+            c, s = np.cos(np.radians(20)), np.sin(np.radians(20))
+            other["CD1_1"], other["CD1_2"] = -SCALE / 3600 * c, SCALE / 3600 * s
+            other["CD2_1"], other["CD2_2"] = SCALE / 3600 * s, SCALE / 3600 * c
+        elif change == "crval":
+            other["CRVAL1"] = CRVAL[0] + 1.0e-3  # inside np.allclose's default rtol at RA 150
+        else:
+            other["CD1_1"], other["CD2_2"] = -1.001 * SCALE / 3600, 1.001 * SCALE / 3600
+        with pytest.raises(RuntimeError, match="different output grid"):
+            stdpsf._check_same_grid(other, sci, CRVAL)
+        assert stdpsf._check_same_grid(_wcs_header(), sci, CRVAL) < 1e-6
 
     def test_grid_mismatch_is_an_error(self, ir_setup):
         spec, exposure, tmp_path = ir_setup
@@ -245,23 +360,109 @@ class TestLibraryFiles:
         with pytest.raises(stdpsf.StdpsfLibraryError, match="download .* failed"):
             stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", broken)
 
+    @staticmethod
+    def _valid_bytes(tmp_path):
+        source = _write_ir_library(tmp_path / "genuine")
+        return source.read_bytes()
+
     def test_download_once_records_the_checksum(self, tmp_path, monkeypatch):
         monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        payload = self._valid_bytes(tmp_path)
         calls = []
 
         def fake(url, dest):
             calls.append(url)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(b"library bytes")
+            dest.write_bytes(payload)
 
         path, rec = stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", fake)
         assert rec["source"] == calls[0] and len(calls) == 1
         assert rec["sha256"] == stdpsf.sha256(path)
         _path, rec2 = stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", fake)
         assert len(calls) == 1 and rec2["source"] == "local" and rec2["sha256"] == rec["sha256"]
-        path.write_bytes(b"truncated")
+        # A valid library file that is not the one downloaded: an error, never ignored.
+        from astropy.io import fits
+
+        with fits.open(path, mode="update", ignore_missing_end=True) as hdul:
+            hdul[0].data[0, 50, 50] *= 1.5
         with pytest.raises(stdpsf.StdpsfLibraryError, match="checksum"):
             stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", fake)
+        assert not list((tmp_path / "lib").glob("*.part"))
+
+    def test_error_page_is_never_published(self, tmp_path, monkeypatch):
+        """Finding 7: an HTTP-success error page is not cached, checksummed or accepted later."""
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+
+        def error_page(url, dest):
+            dest.write_bytes(b"<html>503 Service Unavailable</html>")
+
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="not a readable FITS"):
+            stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", error_page)
+        lib = tmp_path / "lib"
+        assert not (lib / "STDPSF_WFC3IR_F160W.fits").exists()
+        assert "STDPSF_WFC3IR_F160W.fits" not in stdpsf._read_manifest(lib)
+        assert not list(lib.glob("*.part"))
+
+    def test_wrong_kind_is_not_published(self, tmp_path, monkeypatch):
+        """A genuine fixed-focus file served under a focus-diverse name is refused."""
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        payload = self._valid_bytes(tmp_path)
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="not a valid STDPBF"):
+            stdpsf.obtain_library_file("STDPBF_ACSWFC_F814W_SM4.fits", tmp_path / "lib",
+                                       lambda url, dest: dest.write_bytes(payload))
+
+    def test_invalid_cached_file_is_replaced(self, tmp_path, monkeypatch):
+        """A corrupt file cached (with its checksum) by an older version is moved aside and fetched again."""
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        (lib / "STDPSF_WFC3IR_F160W.fits").write_bytes(b"truncated")
+        stdpsf._write_manifest(lib, {"STDPSF_WFC3IR_F160W.fits": {"sha256": stdpsf.sha256(
+            lib / "STDPSF_WFC3IR_F160W.fits")}})
+        payload = self._valid_bytes(tmp_path)
+        path, rec = stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", lib,
+                                               lambda url, dest: dest.write_bytes(payload))
+        assert path.read_bytes() == payload and rec["source"].startswith("https://")
+        assert (lib / "STDPSF_WFC3IR_F160W.fits.invalid").read_bytes() == b"truncated"
+        assert stdpsf._read_manifest(lib)["STDPSF_WFC3IR_F160W.fits"]["sha256"] == rec["sha256"]
+
+    def test_invalid_cached_file_offline_is_a_clear_error(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AUTOREDUCE_OFFLINE", "1")
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        (lib / "STDPSF_WFC3IR_F160W.fits").write_bytes(b"truncated")
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="not a valid library file"):
+            stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", lib)
+
+    def test_manifest_keeps_a_concurrent_entry(self, tmp_path, monkeypatch):
+        """Another process records its file while this one downloads: both entries survive."""
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        payload = self._valid_bytes(tmp_path)
+        lib = tmp_path / "lib"
+
+        def fake(url, dest):
+            stdpsf._write_manifest(lib, {"STDPBF_ACSWFC_F814W_SM4.fits": {"sha256": "ab" * 32}})
+            dest.write_bytes(payload)
+
+        stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", lib, fake)
+        assert set(stdpsf._read_manifest(lib)) == {"STDPBF_ACSWFC_F814W_SM4.fits", "STDPSF_WFC3IR_F160W.fits"}
+
+    def test_truncated_download_against_content_length(self, tmp_path, monkeypatch):
+        import io
+        import urllib.request
+
+        class Response(io.BytesIO):
+            headers = {"Content-Length": "1000"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout=None: Response(b"x" * 10))
+        with pytest.raises(OSError, match="truncated"):
+            _REAL_DOWNLOAD("https://example.invalid/f.fits", tmp_path / "f.part")
 
     def test_env_directory_wins(self, tmp_path, monkeypatch):
         monkeypatch.setenv(stdpsf.ENV_DIR, str(tmp_path / "mine"))
@@ -336,3 +537,154 @@ class TestWiring:
                                                              "blend": {"a": 5, "b": 6, "w": 0.4}}}}
         text = "\n".join(_psf_section({"psf": psf}))
         assert "STDPBF_ACSWFC_F814W_SM3.fits" in text and "j9op14ohq_flc.fits" in text and "5.4" in text
+
+
+class TestRelativePaths:
+    """Finding 6: the science and star-pass drizzles run inside their scratch dir with absolute inputs."""
+
+    @pytest.mark.parametrize("star_pass", [False, True])
+    def test_combine_passes_absolute_inputs(self, tmp_path, monkeypatch, star_pass):
+        from astropy.io import fits
+
+        # combine() imports AstroDrizzle at call time; CI does not install drizzlepac.
+        astrodrizzle = pytest.importorskip("drizzlepac.astrodrizzle")
+
+        from autoreduce.drizzle import combine
+
+        exposure = _write_exposure(tmp_path / "ia1l00aaq_flt.fits")
+        monkeypatch.chdir(tmp_path)
+        seen = []
+
+        def fake(input, output, **kwargs):
+            seen.extend(input)
+            for suffix in ("_drz_sci.fits", "_drz_wht.fits"):
+                fits.PrimaryHDU(np.ones((20, 20), np.float32)).writeto(f"{output}{suffix}")
+
+        monkeypatch.setattr(astrodrizzle, "AstroDrizzle", fake)
+        spec = TargetSpec(name="synth", ra=CRVAL[0], dec=CRVAL[1], instrument="wfc3_ir", filter_name="F160W")
+        adapter = instruments.get("wfc3_ir")
+        run = combine.combine_star_pass if star_pass else combine.combine
+        out = run([Path("ia1l00aaq_flt.fits")], spec, adapter, Path("output/work"))
+        if not star_pass:
+            assert out[2]["weight_type"] == "IVM"  # finding 17: recorded by the backend
+        assert len(seen) == 1 and Path(seen[0]).is_absolute() and Path(seen[0]).samefile(exposure)
+
+
+class TestAcsFocusPath:
+    """
+    Findings 2 and 19 through the real ACS focus path of ``build_stdpsf``: a
+    synthetic two-chip ACS exposure, a 13-level STDPBF grid and build-half
+    stars, one of them with a saturated (DQ 256) core whose value sits inside
+    the focus peak window.
+    """
+
+    N_LEVELS = 13
+    CHIP = (200, 200)
+
+    def _library(self, directory):
+        from astropy.io import fits
+
+        sigmas = 0.8 + 0.06 * np.arange(self.N_LEVELS)
+        cube = np.stack([np.repeat(_gaussian_epsf(s)[None], 8, axis=0) for s in sigmas]).astype(np.float32)
+        directory.mkdir(parents=True, exist_ok=True)
+        header = _library_header(nx=2, ny=4, xs=(1, 200), ys=(1, 200, 2049, 2248))
+        fits.PrimaryHDU(cube, header=header).writeto(directory / "STDPBF_ACSWFC_F814W_SM4.fits")
+        return sigmas
+
+    def _chip_header(self, crval2):
+        from astropy.io import fits
+
+        h = fits.Header()
+        h["CTYPE1"], h["CTYPE2"] = "RA---TAN", "DEC--TAN"
+        h["CRPIX1"], h["CRPIX2"] = 100.0, 100.0
+        h["CRVAL1"], h["CRVAL2"] = CRVAL[0], crval2
+        h["CD1_1"], h["CD1_2"], h["CD2_1"], h["CD2_2"] = -0.05 / 3600, 0.0, 0.0, 0.05 / 3600
+        h["BUNIT"] = "ELECTRONS"
+        return h
+
+    def _exposure(self, path, stars, sigma, saturated, rootname="jabc01xyq"):
+        from astropy.io import fits
+
+        primary = fits.PrimaryHDU()
+        primary.header["ROOTNAME"] = rootname
+        primary.header["EXPSTART"] = 56000.0
+        primary.header["EXPTIME"] = 500.0
+        r = np.arange(self.CHIP[0])
+        yy, xx = np.meshgrid(r, r, indexing="ij")
+        sci = np.full(self.CHIP, 20.0)
+        dq = np.zeros(self.CHIP, np.int16)
+        for i, (x, y) in enumerate(stars):
+            sci += 2.0e5 * np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2)) / (2 * np.pi * sigma ** 2)
+            if i == saturated:
+                cx, cy = int(round(x)), int(round(y))
+                sci[cy, cx] = 45000.0  # a clipped, saturated core: finite and below the 60000 e cut
+                dq[cy, cx] = 256
+        hdus = [primary]
+        for ext, crval2, data in ((1, CRVAL[1], sci), (2, CRVAL[1] + 1.0, np.full(self.CHIP, 20.0))):
+            hdus += [fits.ImageHDU(data.astype(np.float32), header=self._chip_header(crval2), name="SCI", ver=ext),
+                     fits.ImageHDU(np.sqrt(data + 25.0).astype(np.float32), name="ERR", ver=ext),
+                     fits.ImageHDU(dq if ext == 1 else np.zeros(self.CHIP, np.int16), name="DQ", ver=ext)]
+        fits.HDUList(hdus).writeto(path)
+        return path
+
+    STARS = [(40.3, 50.6), (100.2, 140.4), (160.7, 60.2)]  # x-sorted: ranks 0, 2 build; 1 held out
+
+    def _setup(self, tmp_path, monkeypatch, rootnames=("jabc01xyq",)):
+        from astropy.wcs import WCS
+
+        monkeypatch.setenv("AUTOREDUCE_OFFLINE", "1")
+        monkeypatch.delenv(stdpsf.ENV_DIR, raising=False)
+        sigmas = self._library(tmp_path / "cache" / stdpsf.DEFAULT_SUBDIR)
+        exposures = [self._exposure(tmp_path / f"{r}_flc.fits", self.STARS, sigmas[6], saturated=2, rootname=r)
+                     for r in rootnames]
+        header = self._chip_header(CRVAL[1])
+        header["NAXIS"], header["NAXIS1"], header["NAXIS2"] = 2, self.CHIP[1], self.CHIP[0]
+        ra, dec = (float(v) for v in WCS(header).pixel_to_world_values(100.0, 80.0))
+        spec = TargetSpec(name="synth", ra=ra, dec=dec, instrument="acs_wfc", filter_name="F814W",
+                          final_scale=0.05, final_pixfrac=1.0, psf_shape=(11, 11), psf_full_shape=(21, 21))
+        table = {"xcentroid": np.array([s[0] for s in self.STARS]),
+                 "ycentroid": np.array([s[1] for s in self.STARS])}
+        return exposures, spec, header, table
+
+    def _build(self, tmp_path, exposures, spec, header, table):
+        return stdpsf.build_stdpsf(
+            exposures, spec, instruments.get("acs_wfc"), header, tmp_path / "work",
+            cache_root=tmp_path / "cache", stars=table, star_header=header,
+            drizzle_record={"drizzle_kwargs": {"final_bits": 336}}, drizzle_fn=_identity_drizzle)
+
+    def test_saturated_core_is_not_a_focus_star(self, tmp_path, monkeypatch):
+        from astropy.wcs import WCS
+
+        (exposure,), spec, header, table = self._setup(tmp_path, monkeypatch)
+        stars = self.STARS
+        _psf, _full, record, _native = self._build(tmp_path, [exposure], spec, header, table)
+
+        focus = record["focus"]
+        assert focus["n_build_stars"] == 2
+        policy = focus["dq_policy"]
+        assert policy["science_final_bits"] == 336 and not policy["star_fit_ok_bits"] & 256
+        assert focus["ok_bits"] == policy["star_fit_ok_bits"]
+        per = record["focus_per_exposure"]["jabc01xyq_flc.fits"]
+        assert per["n_stars"] == 1  # the saturated build star is refused
+        assert per["focus_level"] == pytest.approx(6.0, abs=0.3)
+        # Finding 19: fixed-level and fitted-focus degrees of freedom are distinct.
+        assert per["dof_fitted_focus"] == per["dof_fixed_level"] - 1
+        # The science bits would have taken the saturated core.
+        assert len(stdpsf.exposure_star_stamps(exposure, np.array(
+            WCS(header).pixel_to_world_values([stars[2][0]], [stars[2][1]])).T, 336)) == 1
+
+    def test_median_fallback_records_the_quantised_focus(self, tmp_path, monkeypatch):
+        """Finding 19: an exposure without stars records the focus its kernel was built from."""
+        exposures, spec, header, table = self._setup(tmp_path, monkeypatch, ("jabc01aaq", "jabc01bbq", "jabc01ccq"))
+        results = iter([
+            {"n_stars": 2, "fitted": True, "blend": {"a": 5, "b": 5, "w": 0.0}, "focus_level": 5.0},
+            {"n_stars": 2, "fitted": True, "blend": {"a": 5, "b": 6, "w": 0.05}, "focus_level": 5.05},
+            {"n_stars": 0, "fitted": False},
+        ])
+        monkeypatch.setattr(stdpsf, "fit_focus", lambda *a, **k: next(results))
+        _psf, _full, record, _native = self._build(tmp_path, exposures, spec, header, table)
+        per = record["focus_per_exposure"]["jabc01ccq_flc.fits"]
+        assert per["median_fitted_focus"] == pytest.approx(5.025)
+        b = per["blend"]
+        assert per["focus_level"] == pytest.approx(b["a"] + b["w"] * (b["b"] - b["a"]))
+        assert per["focus_level"] in (pytest.approx(5.0), pytest.approx(5.05))

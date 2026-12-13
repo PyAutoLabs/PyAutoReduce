@@ -40,7 +40,10 @@ with `aa.Imaging.from_fits(..., orientation="wcs")`.
   (coverage) map cut on the same grid: the weight image each combine backend
   returns (for AstroDrizzle, the IVM weight). It is a diagnostic of how many exposures, and how much
   exposure time, landed on each pixel; the noise map already folds it in, so a
-  model fit never needs it. `WHTTYPE` names the weight type and there is no
+  model fit never needs it. `WHTTYPE` names the weight type, from the
+  `drizzle.weight_type` every combine backend records (`IVM` for HST
+  AstroDrizzle and JWST resample, `INV_BKG_VAR`, the per-frame inverse
+  background variance, for Keck NIRC2), and there is no
   `BUNIT` (the weight is not in the data's units). `reduction.json` lists it in
   `package.products` and `sky_frame.wcs_products`, and `sky_frame.hdus_agree`
   checks its WCS against `data.fits`. Shipped since 2026-12; earlier datasets do

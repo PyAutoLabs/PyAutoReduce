@@ -255,6 +255,42 @@ def test_malformed_cache_is_rejected_and_matching_never_raises(tmp_path):
     assert rec["reference"] == "locus" and "'ra'" in rec["reason"]
 
 
+@pytest.mark.parametrize("cone", [
+    lambda ra, dec, r: (ra, dec, float("nan")),
+    lambda ra, dec, r: (ra, dec, -r),
+    lambda ra, dec, r: (float("nan"), dec, r),
+    lambda ra, dec, r: (ra, float("inf"), r),
+])
+def test_cache_with_a_malformed_cone_is_not_trusted(tmp_path, cone):
+    """Finding 15: a NaN or non-positive radius (or centre) never passes the containment check."""
+    _write_cache(_gaia_table(_wcs(), STAR_XY), tmp_path, cone=cone(*si.footprint_cone(_wcs(), (N, N))))
+    table, info = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert table is None and "not a finite cone" in info["reason"]
+
+
+def test_cache_with_a_malformed_optional_column_falls_back(tmp_path):
+    """Finding 15: a non-numeric optional column rejects the cache; selection takes the normal fallback."""
+    bad = _gaia_table(_wcs(), STAR_XY)
+    bad["phot_g_mean_mag"] = bad["phot_g_mean_mag"].astype(str)
+    bad["phot_g_mean_mag"][0] = "bright"
+    _write_cache(bad, tmp_path)
+    table, info = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert table is None and "'phot_g_mean_mag'" in info["reason"]
+    stars, rec = _select(_field(), _acs(), tmp_path)
+    assert rec["reference"] == "locus"
+
+
+def test_uninterpretable_gaia_table_takes_the_fallback(tmp_path, monkeypatch):
+    _write_cache(_gaia_table(_wcs(), STAR_XY), tmp_path)
+
+    def broken(table, max_g=si.MAX_G):
+        raise ValueError("cannot interpret")
+
+    monkeypatch.setattr(si, "point_sources", broken)
+    stars, rec = _select(_field(), _acs(), tmp_path)
+    assert rec["reference"] == "locus" and "could not be interpreted" in rec["gaia"]["reason"]
+
+
 def test_gaia_query_is_bounded_and_leaves_no_blocking_thread(monkeypatch):
     """#111 Astra finding 8: a hung request returns at the timeout on a daemon thread."""
     import threading

@@ -16,6 +16,11 @@ from typing import Dict, List, Optional
 
 MANIFEST_NAME = "cache_manifest.json"
 REFERENCES_DIRNAME = "crds"
+# The STScI library PSF files (autoreduce.psf.stdpsf.DEFAULT_SUBDIR): shared
+# across targets like the CRDS references, so never evictable payload
+# (PyAutoReduce#119, finding 16).
+STDPSF_LIBRARY_DIRNAME = "stdpsf_lib"
+SHARED_DIRNAMES = (REFERENCES_DIRNAME, STDPSF_LIBRARY_DIRNAME)
 
 
 @dataclass
@@ -97,15 +102,17 @@ class ExposureCache:
     # -- size cap -------------------------------------------------------------
 
     def size_bytes(self) -> int:
-        """Total evictable payload (excludes the shared CRDS references)."""
+        """
+        Total evictable payload: excludes the shared CRDS references and the
+        shared STScI library PSF files, which eviction cannot remove.
+        """
         total = 0
         for path in self.root.rglob("*"):
-            if (
-                path.is_file()
-                and REFERENCES_DIRNAME not in path.parts
-                and path.name != MANIFEST_NAME
-            ):
-                total += path.stat().st_size
+            if not path.is_file() or path.name == MANIFEST_NAME:
+                continue
+            if path.relative_to(self.root).parts[0] in SHARED_DIRNAMES:
+                continue
+            total += path.stat().st_size
         return total
 
     def enforce_cap(self) -> List[str]:

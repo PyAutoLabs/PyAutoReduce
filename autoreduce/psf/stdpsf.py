@@ -149,59 +149,182 @@ def _read_manifest(directory: Path) -> Dict:
     return {}
 
 
+def _write_manifest(directory: Path, manifest: Dict) -> None:
+    """Atomic: a unique temporary file, then ``os.replace`` (call under the lock)."""
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{MANIFEST_NAME}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(manifest, indent=2, sort_keys=True))
+        os.replace(tmp, directory / MANIFEST_NAME)
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+
+
+class _DirectoryLock:
+    """
+    An exclusive lock on ``<directory>/.stdpsf.lock`` (``fcntl.flock``) so
+    concurrent reductions sharing a library directory publish a file and
+    update the manifest one at a time. A no-op where ``fcntl`` is absent or
+    the lock file cannot be created (a read-only shared library directory).
+    """
+
+    def __init__(self, directory: Path):
+        self.path = Path(directory) / ".stdpsf.lock"
+        self.handle = None
+
+    def __enter__(self):
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - not POSIX
+            return self
+        try:
+            self.handle = open(self.path, "a")
+        except OSError:
+            return self
+        fcntl.flock(self.handle, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc):
+        if self.handle is not None:
+            import fcntl
+
+            fcntl.flock(self.handle, fcntl.LOCK_UN)
+            self.handle.close()
+        return False
+
+
 def _download(url: str, dest: Path, timeout: float = 120.0) -> None:
+    """Fetch ``url`` into ``dest``; a body shorter than its Content-Length is an error."""
     import urllib.request
 
     dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + ".part")
-    with urllib.request.urlopen(url, timeout=timeout) as response, open(part, "wb") as out:
+    with urllib.request.urlopen(url, timeout=timeout) as response, open(dest, "wb") as out:
         shutil.copyfileobj(response, out)
-    part.replace(dest)
+        expected = response.headers.get("Content-Length")
+    if expected is not None and dest.stat().st_size != int(expected):
+        raise OSError(f"truncated download: {dest.stat().st_size} of {expected} bytes")
+
+
+# Detector extent (pixels, x and y) of each library detector: the fiducial
+# grid of a genuine file lies inside it.
+_DETECTOR_EXTENT = {"WFC3IR": (1014, 1014), "WFC3UV": (4096, 4102), "ACSWFC": (4096, 4096)}
+
+
+def validate_library_file(path, file_name: str) -> Dict:
+    """
+    Read ``path`` as the library file ``file_name`` and check it is one: a
+    FITS STDPSF/STDPBF cube of the kind the name says (3-D fixed-focus,
+    4-D focus-diverse), finite, with a grid that fits the named detector (and
+    splits into two chips on two-chip detectors). Returns the library;
+    :class:`StdpsfLibraryError` otherwise (finding 7: an HTTP error page or a
+    truncated body is never published).
+    """
+    kind, det = file_name.split("_")[:2]
+    try:
+        library = read_library(path)
+    except StdpsfLibraryError:
+        raise
+    except Exception as err:  # noqa: BLE001 - any unreadable file is invalid
+        raise StdpsfLibraryError(f"{file_name}: not a readable FITS library file ({type(err).__name__}: {err})") from err
+    data = library["data"]
+    want_ndim = 4 if kind == "STDPBF" else 3
+    problems = []
+    if data.ndim != want_ndim:
+        problems.append(f"{data.ndim}-D cube, a {kind} is {want_ndim}-D")
+    elif kind == "STDPBF" and data.shape[0] < 2:
+        problems.append(f"{data.shape[0]} focus level(s)")
+    if data.shape[-1] != data.shape[-2] or data.shape[-1] < 5 * OVERSAMPLING:
+        problems.append(f"stamp shape {data.shape[-2:]}")
+    if not np.all(np.isfinite(data)):
+        problems.append("non-finite values")
+    extent = _DETECTOR_EXTENT.get(det)
+    if extent is not None:
+        if library["xgrid"].min() < -1 or library["xgrid"].max() > extent[0] + 1 or \
+                library["ygrid"].min() < -1 or library["ygrid"].max() > extent[1] + 1:
+            problems.append(f"grid outside the {det} detector")
+    if det in ("ACSWFC", "WFC3UV") and library["ny_grid"] % 2:
+        problems.append(f"{library['ny_grid']} grid rows cannot split into two chips")
+    if problems:
+        raise StdpsfLibraryError(f"{file_name}: not a valid {kind} {det} library file: {'; '.join(problems)}")
+    return library
 
 
 def obtain_library_file(file_name: str, directory: Path, downloader: Callable = None) -> Tuple[Path, Dict]:
     """
     The library file's local path and its record (file name, sha256, where it
     came from). Downloads it once into ``directory`` when absent, unless
-    offline. A checksum recorded at download that no longer matches is an
-    error (a truncated or replaced file), never ignored.
+    offline.
+
+    The download goes to a unique temporary file, is validated
+    (:func:`validate_library_file`) and only then published under its name
+    (``os.replace``), with its checksum added to the manifest; both happen
+    under a directory lock, the manifest reread under the lock and replaced
+    atomically, so concurrent reductions never lose each other's entries
+    (PyAutoReduce#119, finding 7). A cached file that is not a valid library
+    file is moved aside to ``<name>.invalid`` and fetched again. A valid file
+    whose checksum no longer matches the one recorded at download is an
+    error (a replaced file), never ignored.
     """
+    import uuid
+
     directory = Path(directory)
     path = directory / file_name
-    manifest = _read_manifest(directory)
     url = library_url(file_name)
     how = (f"download {file_name} from {url} into {directory}, or point {ENV_DIR} at a "
            "directory that holds it, or choose psf_backend='epsf' (the PSF from the "
            "field's own stars) on the TargetSpec")
     source = "local"
-    if not path.exists():
-        if _offline():
-            raise StdpsfLibraryError(
-                f"STScI library PSF file {file_name} is not in {directory} and "
-                f"AUTOREDUCE_OFFLINE is set, so it cannot be downloaded: {how}"
-            )
-        try:
-            (downloader or _download)(url, path)
-        except Exception as err:  # noqa: BLE001 - re-raised with the remedy
-            raise StdpsfLibraryError(
-                f"STScI library PSF file {file_name} is not in {directory} and the "
-                f"download from {url} failed ({type(err).__name__}: {err}): {how}"
-            ) from err
-        source = url
-        digest = sha256(path)
-        manifest[file_name] = {"url": url, "sha256": digest}
-        try:
-            (directory / MANIFEST_NAME).write_text(json.dumps(manifest, indent=2, sort_keys=True))
-        except OSError:
-            pass
-    else:
-        digest = sha256(path)
-        known = (manifest.get(file_name) or {}).get("sha256")
-        if known and known != digest:
-            raise StdpsfLibraryError(
-                f"{path} does not match the checksum recorded when it was downloaded "
-                f"({digest} != {known}); delete it to download it again, or: {how}"
-            )
+    if not directory.exists() and not _offline():
+        directory.mkdir(parents=True, exist_ok=True)
+    with _DirectoryLock(directory):
+        manifest = _read_manifest(directory)
+        if path.exists():
+            try:
+                validate_library_file(path, file_name)
+            except StdpsfLibraryError as err:
+                quarantined = path.with_name(path.name + ".invalid")
+                os.replace(path, quarantined)
+                manifest.pop(file_name, None)
+                _write_manifest(directory, manifest)
+                if _offline():
+                    raise StdpsfLibraryError(
+                        f"the cached {path} is not a valid library file ({err}); it was moved to "
+                        f"{quarantined.name}, and AUTOREDUCE_OFFLINE is set so it cannot be "
+                        f"downloaded again: {how}"
+                    ) from err
+        if not path.exists():
+            if _offline():
+                raise StdpsfLibraryError(
+                    f"STScI library PSF file {file_name} is not in {directory} and "
+                    f"AUTOREDUCE_OFFLINE is set, so it cannot be downloaded: {how}"
+                )
+            tmp = directory / f".{file_name}.{uuid.uuid4().hex}.part"
+            try:
+                (downloader or _download)(url, tmp)
+                validate_library_file(tmp, file_name)
+                os.replace(tmp, path)
+            except Exception as err:  # noqa: BLE001 - re-raised with the remedy
+                raise StdpsfLibraryError(
+                    f"STScI library PSF file {file_name} is not in {directory} and the "
+                    f"download from {url} failed ({type(err).__name__}: {err}): {how}"
+                ) from err
+            finally:
+                tmp.unlink(missing_ok=True)
+            source = url
+            digest = sha256(path)
+            manifest = _read_manifest(directory)
+            manifest[file_name] = {"url": url, "sha256": digest}
+            _write_manifest(directory, manifest)
+        else:
+            digest = sha256(path)
+            known = (manifest.get(file_name) or {}).get("sha256")
+            if known and known != digest:
+                raise StdpsfLibraryError(
+                    f"{path} does not match the checksum recorded when it was downloaded "
+                    f"({digest} != {known}); delete it to download it again, or: {how}"
+                )
     return path, {"file": file_name, "sha256": digest, "directory": str(directory),
                   "source": source, "url": url}
 

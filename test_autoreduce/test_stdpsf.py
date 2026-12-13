@@ -18,6 +18,9 @@ from autoreduce import instruments
 from autoreduce.psf import stdpsf
 from autoreduce.target import TargetSpec
 
+# Captured at import, before conftest's autouse guard replaces it.
+_REAL_DOWNLOAD = stdpsf._download
+
 SCALE = 0.128
 SHAPE = (1014, 1014)
 CRVAL = (150.0, 2.0)
@@ -344,23 +347,109 @@ class TestLibraryFiles:
         with pytest.raises(stdpsf.StdpsfLibraryError, match="download .* failed"):
             stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", broken)
 
+    @staticmethod
+    def _valid_bytes(tmp_path):
+        source = _write_ir_library(tmp_path / "genuine")
+        return source.read_bytes()
+
     def test_download_once_records_the_checksum(self, tmp_path, monkeypatch):
         monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        payload = self._valid_bytes(tmp_path)
         calls = []
 
         def fake(url, dest):
             calls.append(url)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(b"library bytes")
+            dest.write_bytes(payload)
 
         path, rec = stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", fake)
         assert rec["source"] == calls[0] and len(calls) == 1
         assert rec["sha256"] == stdpsf.sha256(path)
         _path, rec2 = stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", fake)
         assert len(calls) == 1 and rec2["source"] == "local" and rec2["sha256"] == rec["sha256"]
-        path.write_bytes(b"truncated")
+        # A valid library file that is not the one downloaded: an error, never ignored.
+        from astropy.io import fits
+
+        with fits.open(path, mode="update", ignore_missing_end=True) as hdul:
+            hdul[0].data[0, 50, 50] *= 1.5
         with pytest.raises(stdpsf.StdpsfLibraryError, match="checksum"):
             stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", fake)
+        assert not list((tmp_path / "lib").glob("*.part"))
+
+    def test_error_page_is_never_published(self, tmp_path, monkeypatch):
+        """Finding 7: an HTTP-success error page is not cached, checksummed or accepted later."""
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+
+        def error_page(url, dest):
+            dest.write_bytes(b"<html>503 Service Unavailable</html>")
+
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="not a readable FITS"):
+            stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", tmp_path / "lib", error_page)
+        lib = tmp_path / "lib"
+        assert not (lib / "STDPSF_WFC3IR_F160W.fits").exists()
+        assert "STDPSF_WFC3IR_F160W.fits" not in stdpsf._read_manifest(lib)
+        assert not list(lib.glob("*.part"))
+
+    def test_wrong_kind_is_not_published(self, tmp_path, monkeypatch):
+        """A genuine fixed-focus file served under a focus-diverse name is refused."""
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        payload = self._valid_bytes(tmp_path)
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="not a valid STDPBF"):
+            stdpsf.obtain_library_file("STDPBF_ACSWFC_F814W_SM4.fits", tmp_path / "lib",
+                                       lambda url, dest: dest.write_bytes(payload))
+
+    def test_invalid_cached_file_is_replaced(self, tmp_path, monkeypatch):
+        """A corrupt file cached (with its checksum) by an older version is moved aside and fetched again."""
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        (lib / "STDPSF_WFC3IR_F160W.fits").write_bytes(b"truncated")
+        stdpsf._write_manifest(lib, {"STDPSF_WFC3IR_F160W.fits": {"sha256": stdpsf.sha256(
+            lib / "STDPSF_WFC3IR_F160W.fits")}})
+        payload = self._valid_bytes(tmp_path)
+        path, rec = stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", lib,
+                                               lambda url, dest: dest.write_bytes(payload))
+        assert path.read_bytes() == payload and rec["source"].startswith("https://")
+        assert (lib / "STDPSF_WFC3IR_F160W.fits.invalid").read_bytes() == b"truncated"
+        assert stdpsf._read_manifest(lib)["STDPSF_WFC3IR_F160W.fits"]["sha256"] == rec["sha256"]
+
+    def test_invalid_cached_file_offline_is_a_clear_error(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("AUTOREDUCE_OFFLINE", "1")
+        lib = tmp_path / "lib"
+        lib.mkdir()
+        (lib / "STDPSF_WFC3IR_F160W.fits").write_bytes(b"truncated")
+        with pytest.raises(stdpsf.StdpsfLibraryError, match="not a valid library file"):
+            stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", lib)
+
+    def test_manifest_keeps_a_concurrent_entry(self, tmp_path, monkeypatch):
+        """Another process records its file while this one downloads: both entries survive."""
+        monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+        payload = self._valid_bytes(tmp_path)
+        lib = tmp_path / "lib"
+
+        def fake(url, dest):
+            stdpsf._write_manifest(lib, {"STDPBF_ACSWFC_F814W_SM4.fits": {"sha256": "ab" * 32}})
+            dest.write_bytes(payload)
+
+        stdpsf.obtain_library_file("STDPSF_WFC3IR_F160W.fits", lib, fake)
+        assert set(stdpsf._read_manifest(lib)) == {"STDPBF_ACSWFC_F814W_SM4.fits", "STDPSF_WFC3IR_F160W.fits"}
+
+    def test_truncated_download_against_content_length(self, tmp_path, monkeypatch):
+        import io
+        import urllib.request
+
+        class Response(io.BytesIO):
+            headers = {"Content-Length": "1000"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        monkeypatch.setattr(urllib.request, "urlopen", lambda url, timeout=None: Response(b"x" * 10))
+        with pytest.raises(OSError, match="truncated"):
+            _REAL_DOWNLOAD("https://example.invalid/f.fits", tmp_path / "f.part")
 
     def test_env_directory_wins(self, tmp_path, monkeypatch):
         monkeypatch.setenv(stdpsf.ENV_DIR, str(tmp_path / "mine"))

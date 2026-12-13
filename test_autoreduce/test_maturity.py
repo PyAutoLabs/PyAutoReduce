@@ -56,14 +56,14 @@ def test_reader_filters():
     rows = autoreduce.maturity(instrument="hst_wfc3_ir", filter="F160W", product="mosaic")
     assert len(rows) == 1
     assert rows[0].bar1_stars.status == "failed"
-    assert rows[0].bar1_stars.ruled is False
+    assert rows[0].bar1_stars.ruled is True
     assert all(r.product == "exposures" for r in autoreduce.maturity(product="exposures"))
     assert autoreduce.maturity(instrument="no_such") == []
 
 
 def test_dates_are_strings():
     row = autoreduce.maturity(instrument="hst_acs", product="mosaic")[0]
-    assert row.bar1_stars.date == "2026-12-12"
+    assert row.bar1_stars.date == "2026-12-13"
 
 
 @pytest.mark.parametrize(
@@ -89,12 +89,26 @@ def test_proposed_failed_is_allowed():
     assert validate(_record(_row(bar1=_bar(status="failed", date="2026-12-12")))) == []
 
 
-def test_ruled_bar_requires_decision_page(tmp_path):
-    ruled = _bar(status="passed", ruled=True, date="2026-12-12", evidence="https://x")
-    rows = rows_from(_record(_row(bar1=ruled)))
-    assert missing_decision_pages(rows, tmp_path) == ["hst_acs_F814W_mosaic.md"]
+def test_ruled_researched_bar_requires_decision_page(tmp_path):
+    for status in ("passed", "failed", "in_research"):
+        ruled = _bar(status=status, ruled=True, date="2026-12-12", evidence="https://x")
+        rows = rows_from(_record(_row(bar1=ruled)))
+        assert missing_decision_pages(rows, tmp_path) == ["hst_acs_F814W_mosaic.md"]
     (tmp_path / "hst_acs_F814W_mosaic.md").write_text("# decision\n")
     assert missing_decision_pages(rows, tmp_path) == []
+
+
+def test_ruled_unresearched_bar_needs_no_page(tmp_path):
+    ruled = _bar(ruled=True, date="2026-12-12", evidence="https://x")
+    rows = rows_from(_record(_row(bar1=ruled, bar2=ruled)))
+    assert validate(_record(_row(bar1=ruled, bar2=ruled))) == []
+    assert missing_decision_pages(rows, tmp_path) == []
+
+
+def test_shipped_record_is_ruled():
+    for row in autoreduce.maturity():
+        for bar in (row.bar1_stars, row.bar2_lensing):
+            assert bar.ruled and bar.date == "2026-12-13" and bar.evidence.startswith("https://")
 
 
 def test_renderers():
@@ -103,8 +117,11 @@ def test_renderers():
     assert unresearched.count(".") == 2  # one sentence ending "maturity.yaml)."
     assert render_status_cell(autoreduce.maturity(instrument="alma")) == "Unresearched"
     cell = render_status_cell(autoreduce.maturity(instrument="hst_wfc3_ir", product="mosaic"))
-    assert cell == "Stars: failed (proposed) · Lensing: failed (proposed)"
-    assert "(proposed)" in render_banner("hst_acs")
+    assert cell == "Stars: failed · Lensing: failed"
+    assert "proposed" not in render_banner("hst_acs")
+    proposed = rows_from(_record(_row(bar1=_bar(status="failed", date="2026-12-12"))))
+    banner = render_banner("hst_acs", proposed)
+    assert "failed (proposed)" in banner and '"proposed" means' in banner
 
 
 def test_validate_does_not_mutate():

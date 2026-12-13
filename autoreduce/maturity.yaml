@@ -6,8 +6,9 @@
 #       llms.txt) is generated from it by autoreduce_workspace
 #       tools/maturity_surfaces.py. Never hand-edit those surfaces.
 #   R4  Bar verdicts are the human's. A bar is `ruled: true` only once the
-#       human has ruled it, with a date, evidence and a decision page under
-#       docs/maturity/. Until then a status is a proposal.
+#       human has ruled it, with a date and evidence, plus a decision page
+#       under docs/maturity/ unless the bar is unresearched. Until then a
+#       status is a proposal.
 #   R7  Nothing is deleted. Unresearched instruments keep their code and
 #       scripts; they just say they are unresearched.
 #
@@ -24,14 +25,14 @@ rows:
     product: mosaic
     bar1_stars:
       status: in_research
-      ruled: false
-      date: 2026-12-12
+      ruled: true
+      date: 2026-12-13
       evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f814w.md
       note: The library has no library-PSF route yet; the 1430 central misfit is still open.
     bar2_lensing:
       status: in_research
-      ruled: false
-      date: 2026-12-12
+      ruled: true
+      date: 2026-12-13
       evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f814w.md
       note: The 0946 subhalo is recovered; the default PSF and the lens-core excess are still open.
 
@@ -40,15 +41,15 @@ rows:
     product: exposures
     bar1_stars:
       status: unresearched
-      ruled: false
-      date: null
-      evidence: null
+      ruled: true
+      date: 2026-12-13
+      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106
       note: Not yet tested.
     bar2_lensing:
       status: unresearched
-      ruled: false
-      date: null
-      evidence: null
+      ruled: true
+      date: 2026-12-13
+      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106
       note: Not yet tested.
 
   - instrument: hst_wfc3_ir
@@ -56,15 +57,15 @@ rows:
     product: mosaic
     bar1_stars:
       status: failed
-      ruled: false
-      date: 2026-12-12
-      evidence: Science/development/reduce_hst_f160w/wiki/project/results_summary.md
+      ruled: true
+      date: 2026-12-13
+      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879
       note: Drizzled stars leave 3.6-5.0% core residuals; not publication quality in the reduce_hst_f160w project's own words.
     bar2_lensing:
       status: failed
-      ruled: false
-      date: 2026-12-12
-      evidence: Science/development/reduce_hst_f160w/wiki/project/results_summary.md
+      ruled: true
+      date: 2026-12-13
+      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879
       note: Every drizzle leaves a lens-core checkerboard; not publication quality in the reduce_hst_f160w project's own words.
 
   - instrument: hst_wfc3_ir
@@ -72,43 +73,43 @@ rows:
     product: exposures
     bar1_stars:
       status: in_research
-      ruled: false
-      date: 2026-12-12
-      evidence: Science/development/reduce_hst_f160w/wiki/project/results_summary.md
+      ruled: true
+      date: 2026-12-13
+      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879
       note: Passes with the project's scripts (0.8% core RMS); not yet with library code.
     bar2_lensing:
       status: in_research
-      ruled: false
-      date: 2026-12-12
-      evidence: Science/development/reduce_hst_f160w/wiki/project/results_summary.md
+      ruled: true
+      date: 2026-12-13
+      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/97#issuecomment-7527414879
       note: Fitting the four exposures removes the checkerboard; not yet with library code.
 
   - instrument: hst_wfc3_uvis
     filter: any
     product: mosaic
-    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
-    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar1_stars: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}
 
   - instrument: jwst_nircam
     filter: any
     product: mosaic
-    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
-    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar1_stars: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}
 
   - instrument: keck_nirc2
     filter: any
     product: mosaic
-    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
-    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar1_stars: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}
 
   - instrument: alma
     filter: any
     product: mosaic
-    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
-    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar1_stars: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}
 
   - instrument: surveys
     filter: any
     product: mosaic
-    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
-    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar1_stars: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: true, date: 2026-12-13, evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106, note: Not yet tested.}

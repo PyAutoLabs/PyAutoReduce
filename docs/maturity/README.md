@@ -47,11 +47,12 @@ Each bar has a `status`, `ruled` (true or false), `date`, `evidence` (a link or 
 | `passed` | It meets the bar. Needs `ruled: true`. |
 | `failed` | It does not meet the bar. May stand as a proposal. |
 
-A ruled bar needs a date, evidence and a decision page in this folder. The unit tests check all of this.
+A ruled bar needs a date and evidence. Once a row has a ruled bar that is not `unresearched`, it also needs a
+decision page in this folder. The unit tests check all of this.
 
 ## Decision pages
 
-When a person rules a bar, add a page here named `<instrument>_<filter>_<product>.md`, for example
+When a person rules a bar that is not `unresearched`, add a page here named `<instrument>_<filter>_<product>.md`, for example
 `hst_acs_F814W_mosaic.md`. Use this template:
 
 ```markdown

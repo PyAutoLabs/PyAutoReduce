@@ -102,7 +102,8 @@ def validate(data: dict) -> List[str]:
     Return a list of schema errors in a parsed record (empty when valid).
 
     A bar's status must be known; ``passed`` requires ``ruled: true``; a ruled
-    bar needs a date and evidence. ``failed`` may stand as a proposal.
+    bar needs a date and evidence. ``failed`` may stand as a proposal. The
+    decision-page rule is checked by ``missing_decision_pages``.
     """
     errors = []
     if not isinstance(data, dict):
@@ -161,11 +162,19 @@ def validate(data: dict) -> List[str]:
 
 
 def missing_decision_pages(rows: List[MaturityRow], docs_dir) -> List[str]:
-    """Return the decision pages a ruled bar needs but ``docs_dir`` lacks."""
+    """
+    Return the decision pages ``docs_dir`` lacks.
+
+    A row needs a page once any of its bars is ruled with a status other than
+    ``unresearched`` (a ruled unresearched bar has nothing to evidence).
+    """
     docs_dir = Path(docs_dir)
     missing = []
     for row in rows:
-        if any(getattr(row, bar).ruled for bar in BARS):
+        if any(
+            getattr(row, bar).ruled and getattr(row, bar).status != "unresearched"
+            for bar in BARS
+        ):
             if not (docs_dir / row.page_name).is_file():
                 missing.append(row.page_name)
     return missing
@@ -260,7 +269,11 @@ def render_banner(instrument: str, rows: Optional[List[MaturityRow]] = None) -> 
             f"(see {RECORD_PATH})."
         )
     parts = "; ".join(f"{_row_name(row)} — {_row_summary(row)}" for row in rows)
-    return (
-        f"Maturity: {parts}; \"proposed\" means not yet ruled by a human "
-        f"(see {RECORD_PATH})."
+    unruled = any(
+        not getattr(row, bar).ruled and getattr(row, bar).status != "unresearched"
+        for row in rows
+        for bar in BARS
     )
+    if unruled:
+        parts += '; "proposed" means not yet ruled by a human'
+    return f"Maturity: {parts} (see {RECORD_PATH})."

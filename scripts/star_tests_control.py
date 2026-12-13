@@ -36,6 +36,13 @@ Reads only; writes to --out:
         [--part f160w f814w] [--lenses ...]
 
 Outputs: control.json (all rows and summaries), control.md (tables).
+
+Two kinds of number (PyAutoReduce#113): the **pooled / T7** numbers, which
+reproduce the projects (aliasing medians pooled over each side's own rows;
+T7's fixed 7 x 7 stamp ratio), and the **common / matched** numbers, the
+library's headline (aliasing on the stars fitted on both sides, each star's
+exposures aggregated first; the native/drizzled ratio over one angular
+aperture, normalised by pixel area).
 """
 
 import argparse
@@ -206,7 +213,7 @@ def f160w(args, out):
                     library[key]["frame_epsf_error"] = f"{type(err).__name__}: {err}"
             log("f160w", lens, variant, f"{time.time() - t0:.1f}s")
     # Pool as the project did: rows of stars with median exposure S/N > 100.
-    summary = {}
+    summary, common = {}, {}
     for subset, keep in (("point_sources", lambda r: r["star"] in POINT_SOURCES), ("all", lambda r: True)):
         for psf in sorted({r["psf"] for r in rows}):
             for variant in VARIANTS:
@@ -215,7 +222,15 @@ def f160w(args, out):
                            and r.get("snr_exp") is not None and r["snr_exp"] > 100 and keep(r)]
                     if sel and not (kind == "exposure" and variant != "default"):
                         summary[f"{subset}/{psf}/{variant if kind == 'drizzle' else 'exposures'}"] = pooled(sel)
-    return {"rows": rows, "summary": summary, "library": library, "notes": notes, "pixels_per_fwhm": pix}
+                # Library headline: the same rows, stars on both sides only,
+                # each star's exposures (this run's) aggregated first.
+                sel = [r for r in rows if r["psf"] == psf and r["variant"] == variant
+                       and r.get("snr_exp") is not None and r["snr_exp"] > 100 and keep(r)]
+                if any(r["kind"] == "drizzle" for r in sel) and any(r["kind"] == "exposure" for r in sel):
+                    common[f"{subset}/{psf}/{variant}"] = st.aliasing_common_summary(
+                        sel, key=lambda r: (r["lens"], r["star"]))
+    return {"rows": rows, "summary": summary, "common": common, "library": library, "notes": notes,
+            "pixels_per_fwhm": pix}
 
 
 # ---------------------------------------------------------------------------
@@ -271,10 +286,12 @@ def f814w(args, out):
         radec_old, _a, b_old = PB.select_stars(lens)
         xy_old = np.array(wcs.world_to_pixel_values(radec_old[:, 0], radec_old[:, 1])).T
         t7_ids = [r["star"] for r in json.loads((tables / f"t7_{lens}.json").read_text())]
+        scales = dict(native_scale=adapter.native_scale, mosaic_scale=spec.final_scale)
         res = st.native_vs_drizzled_ratio(images(), mosaic, radec_old, native, pbf_t7,
-                                          peak_range=T7_PEAK_RANGE, star_ids=[str(i) for i in range(len(radec_old))])
+                                          peak_range=T7_PEAK_RANGE, star_ids=[str(i) for i in range(len(radec_old))],
+                                          **scales)
         lr["t7_project_list"] = res["summary"]
-        lr["t7_project_list_ids_match"] = sorted(int(r["star"]) for r in res["rows"]) == sorted(t7_ids)
+        lr["t7_project_list_ids_match"] = sorted(int(r["star"]) for r in res["rows"] if "ratio" in r) == sorted(t7_ids)
         lr["t7_rows"] = res["rows"]
         # T6's own scored held-out stars (exact; on 1430 today's find_stars
         # returns 2 more stars than the project's run, shifting the split).
@@ -304,7 +321,7 @@ def f814w(args, out):
         covered = [i for i in range(len(xy4))
                    if np.hypot(*(xy_old[t7_ids] - xy4[i]).T).min() < 1.0] if t7_ids else []
         res = st.native_vs_drizzled_ratio(images(), mosaic, radec4[covered], native, pbf_t7,
-                                          peak_range=T7_PEAK_RANGE)
+                                          peak_range=T7_PEAK_RANGE, **scales)
         lr["t7_4a_list"] = {**res["summary"], "n_4a_stars": len(xy4), "n_covered_by_project_psf_mosaic": len(covered)}
         log("f814w", lens, "4a list done", f"{time.time() - t0:.1f}s")
 
@@ -367,6 +384,21 @@ def report(res):
             lines.append(f"| {v} {VARIANTS[v][0]}\" | {_f(p[0], True)} / {_f(p[1], True)} | "
                          f"{_f(a.get('core_rms_frac'), True)} | {_f(b.get('core_rms_frac'), True)} | "
                          f"{_f(c.get('core_rms_frac'), True)} ({c.get('n_stars', '-')}) | {a.get('n_stars', '-')} |")
+        cm = res["f160w"].get("common", {})
+        lines += ["", "Library headline, common stars (stars fitted on both sides, each star's exposures "
+                  "aggregated first; core RMS / peak, exposures / drizzle / drizzle-over-exposures, n common):", "",
+                  "| drizzle | point sources, STDPSF lens | point sources, STDPSF at_star | all 9, STDPSF lens |",
+                  "|---|---|---|---|"]
+
+        def _c(c):
+            if not c:
+                return "-"
+            return (f"{_f(c['exposures']['core_rms_frac'], True)} / {_f(c['drizzle']['core_rms_frac'], True)} / "
+                    f"{_f(c['core_rms_ratio_drizzle_over_exposures'])} ({c['n_common']})")
+
+        for v in VARIANTS:
+            lines.append(f"| {v} {VARIANTS[v][0]}\" | {_c(cm.get(f'point_sources/stdpsf_lens/{v}'))} | "
+                         f"{_c(cm.get(f'point_sources/stdpsf_at_star/{v}'))} | {_c(cm.get(f'all/stdpsf_lens/{v}'))} |")
         lines += ["", "All 9 project stars (project star_summary.csv: exposures 1.82%, drizzles 7.2-10.9%):", "",
                   "| image | library code, STDPSF lens | chi2_nu (fit region) | core chi2 / pixel |",
                   "|---|---|---|---|"]
@@ -401,6 +433,25 @@ def report(res):
                 f"({_f(r.get('t6_per_star_median_rel_diff'), True, 1)} per star) | "
                 f"{_f(r['t6_4a_list']['chi2_nu_bright_half']['median'])} | "
                 f"{_f((ho.get('chi2_nu_bright_half') or {}).get('median'))} |")
+        lines += ["", "Library headline: matched-aperture ratio (one angular aperture on both grids, pixel-area "
+                  "normalised; n) and the T7 equal-scale label; library validate aliasing on common stars "
+                  "(drizzle / exposure core RMS, n common) against pooled:", "",
+                  "| lens | matched, project list, same PSF | T7 equal-scale label, project list | "
+                  "matched, 4a list | matched, library routes | library aliasing common (n) | "
+                  "library aliasing pooled |", "|---|---|---|---|---|---|---|"]
+        for lens, r in res["f814w"].items():
+            lib = r["library_validate_block"]
+            nv = (lib.get("native_vs_drizzled") or {}).get("summary") or {}
+            al = (lib.get("aliasing") or {}).get("summary") or {}
+            com, poo = al.get("common") or {}, al.get("pooled") or {}
+            t7 = r["t7_project_list"]
+            lines.append(
+                f"| {lens} | {_f(t7.get('ratio_matched'), nd=3)} ({t7.get('n_stars_matched', '-')}) | "
+                f"{_f(t7.get('ratio_t7_equal_scale'), nd=3)} | "
+                f"{_f(r['t7_4a_list'].get('ratio_matched'), nd=3)} ({r['t7_4a_list'].get('n_stars_matched', '-')}) | "
+                f"{_f(nv.get('ratio_matched'), nd=3)} ({nv.get('n_stars_matched', '-')}) | "
+                f"{_f(com.get('core_rms_ratio_drizzle_over_exposures'))} ({com.get('n_common', com.get('skipped', '-'))}) | "
+                f"{_f(poo.get('core_rms_ratio_drizzle_over_exposures'))} |")
         lines += ["", "Library validate stage timing (s) per lens:", ""]
         for lens, r in res["f814w"].items():
             lines.append(f"- {lens}: {r['library_validate_block'].get('timing_s')}; route A build "

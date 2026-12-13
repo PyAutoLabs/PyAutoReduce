@@ -545,7 +545,9 @@ class TestRelativePaths:
     @pytest.mark.parametrize("star_pass", [False, True])
     def test_combine_passes_absolute_inputs(self, tmp_path, monkeypatch, star_pass):
         from astropy.io import fits
-        from drizzlepac import astrodrizzle
+
+        # combine() imports AstroDrizzle at call time; CI does not install drizzlepac.
+        astrodrizzle = pytest.importorskip("drizzlepac.astrodrizzle")
 
         from autoreduce.drizzle import combine
 

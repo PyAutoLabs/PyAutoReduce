@@ -174,6 +174,15 @@ def settings_rows(record: Dict) -> Tuple[List[Tuple], List[Tuple]]:
     return differences, rows
 
 
+def missing_settings(record: Dict) -> List[str]:
+    """Imaging settings TargetSpec has today that an older record does not hold."""
+    target = record.get("target") or {}
+    if not target:
+        return []
+    return [n for n in spec_defaults() if n not in target and n not in _IDENTITY_FIELDS
+            and not n.startswith(_OTHER_FAMILY_PREFIXES) and n not in _OTHER_FAMILY_FIELDS]
+
+
 # ---------------------------------------------------------------------------
 # Warnings
 
@@ -702,7 +711,11 @@ def build_markdown(record: Dict, folder: Path) -> str:
     if differences:
         lines += _table(("setting", "value", "default", "what it does"), differences)
     else:
-        lines.append("None: every setting is the default.")
+        lines.append("None: every recorded setting is the default.")
+    unrecorded = missing_settings(record)
+    if unrecorded:
+        lines += ["", "This record is older than these settings, so it does not hold them (the stage "
+                  "sections below say what was actually done): " + ", ".join(f"`{n}`" for n in unrecorded) + "."]
     lines += [""]
     lines += ["## Warnings", ""]
     lines += [f"- {w}" for w in warnings] if warnings else ["None: every recorded check passed."]

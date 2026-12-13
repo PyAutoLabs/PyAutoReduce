@@ -178,6 +178,14 @@ class TestReport:
         assert "reduce the dataset again" in md
         assert _is_png(folder / "reduction.png")
 
+    def test_older_record_names_unrecorded_settings(self, tmp_path):
+        rec = _record(validation=False)
+        del rec["target"]["noise_calibration"]
+        folder = _dataset(tmp_path / "older", rec)
+        autoreduce.report(folder, png=False)
+        assert "does not hold them" in (folder / "reduction.md").read_text()
+        assert "`noise_calibration`" in (folder / "reduction.md").read_text()
+
     def test_missing_fits_give_empty_panels(self, tmp_path):
         folder = _dataset(tmp_path / "bare", _record(), stamps=False, fits_files=())
         written = autoreduce.report(folder)

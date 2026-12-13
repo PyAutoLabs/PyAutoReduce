@@ -418,3 +418,89 @@ def test_native_pixels_per_fwhm_from_models():
     assert set(out["per_image"]) == {"a_1", "b_1"}
     # Pixel-integrated: the native FWHM includes the pixel response.
     assert out["pixels_per_fwhm"] == pytest.approx(2.3548 * np.sqrt(sigma ** 2 + 1 / 12), rel=0.12)
+
+
+# ---------------------------------------------------------------------------
+# Exposure identity (PyAutoReduce#111, Astra finding 1)
+
+
+def _write_exposure(path, image, sigma=None, rootname=None, dq=None):
+    from astropy.io import fits
+
+    primary = fits.PrimaryHDU()
+    if sigma is not None:
+        primary.header["TESTSIG"] = sigma
+    if rootname is not None:
+        primary.header["ROOTNAME"] = rootname
+    hdr = image.wcs.to_header()
+    hdus = [primary,
+            fits.ImageHDU(image.sci.astype(np.float32), header=hdr, name="SCI", ver=1),
+            fits.ImageHDU(np.sqrt(image.var).astype(np.float32), header=hdr, name="ERR", ver=1),
+            fits.ImageHDU(np.zeros(image.sci.shape, np.int16) if dq is None else dq.astype(np.int16),
+                          header=hdr, name="DQ", ver=1)]
+    fits.HDUList(hdus).writeto(path)
+    return path
+
+
+JWST_NAMES = ("jw01234001001_01101_00001_nrcb1_cal.fits", "jw01234001001_01101_00002_nrcb1_cal.fits")
+
+
+def test_exposure_identity_jwst_stems_and_hst_rootname():
+    from autoreduce.package.frames import exposure_identity
+
+    assert exposure_identity(JWST_NAMES[0], {}) == "jw01234001001_01101_00001_nrcb1"
+    assert exposure_identity(JWST_NAMES[1], {}) != exposure_identity(JWST_NAMES[0], {})
+    assert exposure_identity("/x/jabc01abq_flc.fits", {"ROOTNAME": "JABC01ABQ "}) == "jabc01abq"
+    assert exposure_identity("/x/jabc01abq_flc.fits", {}) == "jabc01abq"
+
+
+def test_jwst_exposures_in_one_visit_keep_distinct_psfs_and_stamps(tmp_path, monkeypatch):
+    """
+    Two NIRCam exposures of one visit (no ROOTNAME, same ``jw..`` prefix),
+    each with its own PSF: both get their own key, each is fitted with its own
+    model, and both exposures' stamps survive. Before #111 both were keyed
+    ``jw01234001001_1``: one model scored both and the stamps overwrote.
+    """
+    from autoreduce.psf import frame_epsf
+    from autoreduce.validation import star_validation
+
+    sigmas = (0.8, 1.6)
+    paths = []
+    for name, sigma, off in zip(JWST_NAMES, sigmas, ((0.0, 0.0), (0.5, 0.5))):
+        (exp,), mosaic, _ = make_field(sigma, STARS, offsets=(off,), seed=11)
+        paths.append(_write_exposure(tmp_path / name, exp, sigma=sigma))
+
+    def fake_model(hdul, extver, spec, adapter):
+        return GaussModel(hdul[0].header["TESTSIG"]), {"method": "test"}
+
+    monkeypatch.setattr(frame_epsf, "frame_epsf_model", fake_model)
+    radec = radec_of(STARS)
+    psfs, record, models = star_validation.frame_models(paths, radec, None, None)
+    keys = {"jw01234001001_01101_00001_nrcb1_1", "jw01234001001_01101_00002_nrcb1_1"}
+    assert set(psfs) == keys and len(record) == 2
+    assert {k: m.sigma for k, m in models.items()} == dict(zip(sorted(keys), sigmas))
+
+    images = list(st.iter_exposure_images(paths))
+    assert {im.name for im in images} == keys
+    res = st.aliasing_test(images, mosaic, radec, st.per_image_psf(psfs),
+                           st.kernel_psf(gaussian_image((25, 25), 12, 12, 1.0)),
+                           native_scale=0.1, mosaic_scale=0.05, exposure_margin=2)
+    exp_rows = [r for r in res["rows"] if r["kind"] == "exposure"]
+    assert {r["image"] for r in exp_rows} == keys
+    # Each exposure fitted with its own PSF: a swapped model would leave
+    # chi2_nu >> 1 on one of them.
+    assert max(r["chi2_nu"] for r in exp_rows) < 3.0
+    for key in keys:
+        assert sum(k.startswith("aliasing/exposure/") and k.endswith("/" + key) for k in res["stamps"]) == len(STARS)
+
+
+def test_duplicate_exposure_identity_is_rejected(tmp_path):
+    from autoreduce.validation import star_validation
+
+    (exp,), _m, _ = make_field(1.0, STARS, offsets=((0.0, 0.0),))
+    a = _write_exposure(tmp_path / "a_flc.fits", exp, rootname="jabc01abq")
+    b = _write_exposure(tmp_path / "b_flc.fits", exp, rootname="JABC01ABQ")
+    with pytest.raises(ValueError, match="duplicate exposure identity"):
+        list(st.iter_exposure_images([a, b]))
+    with pytest.raises(ValueError, match="duplicate exposure identity"):
+        star_validation.frame_models([a, b], radec_of(STARS), None, None)

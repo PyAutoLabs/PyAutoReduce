@@ -40,6 +40,57 @@ from . import cosmic_rays as cr_mod
 MANIFEST_VERSION = 2
 
 
+PRODUCT_SUFFIXES = ("_cal", "_crf", "_flc", "_flt")
+
+
+def exposure_identity(path, primary=None) -> str:
+    """
+    The exposure (+ detector) identity of one calibrated file, lower case.
+
+    HST primaries carry ROOTNAME; JWST files don't — their stem minus the
+    product suffix (``jw..._nrcb1``) is the exposure+detector identity. The
+    naive ``split('_')[0]`` collides across a JWST visit (every exposure and
+    detector shares the ``jw<program><obs><visit>`` prefix). Shared by frame
+    packaging and the star tests (PyAutoReduce#111, Astra finding 1) so both
+    name an exposure the same way.
+    """
+    stem = Path(str(path)).stem
+    for suffix in PRODUCT_SUFFIXES:
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    root = str((primary or {}).get("ROOTNAME", "") or "").strip().lower()
+    return root or stem.lower()
+
+
+def unique_exposure_identities(paths, primaries=None) -> List[str]:
+    """
+    :func:`exposure_identity` of every path, raising ``ValueError`` on a
+    repeat: two files with one identity are the same exposure ingested twice
+    (or a naming collision), and keying products by identity would silently
+    let one overwrite the other.
+    """
+    seen: Dict[str, str] = {}
+    out = []
+    for i, path in enumerate(paths):
+        primary = primaries[i] if primaries is not None else _primary_header(path)
+        ident = exposure_identity(path, primary)
+        if ident in seen:
+            raise ValueError(
+                f"duplicate exposure identity {ident!r}: {seen[ident]} and "
+                f"{Path(str(path)).name} would share one key"
+            )
+        seen[ident] = Path(str(path)).name
+        out.append(ident)
+    return out
+
+
+def _primary_header(path):
+    from astropy.io import fits
+
+    return fits.getheader(path, 0)
+
+
 class _ChipSkip(Exception):
     """A chip that cannot ship a cutout (no overlap with the target region)."""
 
@@ -416,16 +467,7 @@ def package_frame_products(
     for path in exposures:
         with fits.open(path) as hdul:
             primary = hdul[0].header
-            # HST primaries carry ROOTNAME; JWST files don't — their stem
-            # minus the product suffix (jw..._nrcb1) is the exposure+detector
-            # identity. The naive split('_')[0] would collide across a JWST
-            # visit and trip the duplicate guard below.
-            stem = Path(path).stem
-            for suffix in ("_cal", "_crf", "_flc", "_flt"):
-                if stem.endswith(suffix):
-                    stem = stem[: -len(suffix)]
-                    break
-            rootname = str(primary.get("ROOTNAME", stem)).strip().lower()
+            rootname = exposure_identity(path, primary)
             # One file per exposure is an identity assumption, not a hope:
             # a repeated ROOTNAME means the same exposure was ingested twice
             # (e.g. a direct FLC plus its renamed HAP copy) — the mosaic

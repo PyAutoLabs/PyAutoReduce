@@ -84,13 +84,18 @@ def frame_models(exposures: Sequence, radec: np.ndarray, spec, adapter):
     from astropy.io import fits
     from astropy.wcs import WCS, FITSFixedWarning
 
+    from ..package.frames import unique_exposure_identities
     from ..psf import frame_epsf as frame_epsf_mod
 
+    exposures = list(exposures)
+    # The same identity as frame packaging and iter_exposure_images: JWST
+    # exposures in one visit share their first filename token, so keying on it
+    # would let one chip's model replace another's. Duplicates raise.
+    roots = unique_exposure_identities(exposures)
     psfs, record, models = {}, [], {}
-    for path in exposures:
+    for path, root in zip(exposures, roots):
         with fits.open(path) as hdul, warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
-            root = str(hdul[0].header.get("ROOTNAME", "") or "").strip().lower() or Path(path).name.split("_")[0]
             for hdu in [h for h in hdul if h.name == "SCI"]:
                 extver = int(hdu.ver)
                 ny, nx = hdu.data.shape

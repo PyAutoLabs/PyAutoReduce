@@ -151,18 +151,24 @@ def iter_exposure_images(paths: Iterable, ok_bits: int = 0, sci_ext: str = "SCI"
     chip is ~140 MB as float64, so they are never all held at once).
 
     ``var = ERR**2``; ``bad`` = DQ bits outside ``ok_bits`` set, or non-finite
-    data, or ERR <= 0. Exposures without ERR/DQ extensions are skipped.
+    data, or ERR <= 0. Exposures without ERR/DQ extensions are skipped. Chips
+    are named ``<exposure identity>_<EXTVER>``
+    (:func:`autoreduce.package.frames.exposure_identity`); two files with one
+    identity raise ``ValueError``.
     """
     from astropy.io import fits
     from astropy.wcs import WCS, FITSFixedWarning
     import warnings
 
-    for path in paths:
+    from ..package.frames import unique_exposure_identities
+
+    paths = list(paths)
+    # One identity per exposure (ROOTNAME, or the JWST stem minus the product
+    # suffix); a repeat raises rather than letting two exposures share stamps.
+    roots = unique_exposure_identities(paths)
+    for path, root in zip(paths, roots):
         with fits.open(path) as hdul, warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
-            root = str(hdul[0].header.get("ROOTNAME", "") or "").strip().lower()
-            if not root:
-                root = str(path).split("/")[-1].split("_")[0]
             extvers = [int(h.ver) for h in hdul if h.name == sci_ext]
             for extver in extvers:
                 try:

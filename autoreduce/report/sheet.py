@@ -316,7 +316,9 @@ def _stars(fig, spec_area, folder: Path, record) -> None:
     stars = _choose_stars(validation, stamps) if stamps else []
     if not stars:
         ax = fig.add_subplot(spec_area)
-        if not headline.get("recorded"):
+        if not record:
+            msg = "no reduction.json: no star tests recorded"
+        elif not headline.get("recorded"):
             msg = f"star tests {headline.get('why')}"
         elif not stamps_rel:
             msg = "no star stamps were written"
@@ -358,6 +360,8 @@ def _numbers(ax, record) -> None:
         lines = []
         for k, v in headline["items"]:
             lines += textwrap.wrap(f"{k}:", 46) + [f"    {v}"]
+    elif not record:
+        lines = textwrap.wrap("No reduction.json in this folder, so no star tests are recorded.", 46)
     else:
         lines = textwrap.wrap(f"Star tests {headline.get('why', 'not recorded')}.", 46)
         if not record.get("validation"):

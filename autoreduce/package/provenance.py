@@ -22,6 +22,7 @@ _PACKAGES = (
     # CRDS assigns the reference files; its version is part of the
     # calibration state (see `calibration_state`).
     "crds",
+    "matplotlib",
 )
 
 
@@ -137,6 +138,34 @@ def exposure_facts(paths: Sequence[Path]) -> List[Dict]:
                 }
             )
     return facts
+
+
+def exposure_footprints(paths: Sequence[Path]) -> List[Dict]:
+    """
+    The sky footprint of every SCI chip of every exposure: its four corner
+    (RA, Dec) in degrees through the full distortion model. The report's
+    footprint panel draws them, so ``reduction.json`` keeps it after the
+    exposures are evicted. A chip whose WCS cannot be read is recorded with
+    the error instead of corners.
+    """
+    import warnings
+
+    from astropy.io import fits
+    from astropy.wcs import WCS, FITSFixedWarning
+
+    out = []
+    for path in paths:
+        with fits.open(path) as hdul, warnings.catch_warnings():
+            warnings.simplefilter("ignore", FITSFixedWarning)
+            for hdu in _sci_extensions(hdul):
+                entry = {"file": Path(path).name, "extver": int(hdu.ver)}
+                try:
+                    corners = WCS(hdu.header, fobj=hdul).calc_footprint()
+                    entry["corners_radec"] = [[float(ra), float(dec)] for ra, dec in corners]
+                except Exception as exc:  # noqa: BLE001 - recorded, never raised
+                    entry["error"] = f"{type(exc).__name__}: {exc}"
+                out.append(entry)
+    return out
 
 
 # Primary-header keywords that end like reference files but are not CRDS

@@ -105,24 +105,32 @@ def _asinh_norm(img):
 
 
 # Signal-to-noise ticks offered on the colorbar (those inside the range are used).
-_SNR_TICKS = (-30, -10, -5, -3, 0, 3, 5, 10, 30, 100, 300, 1000, 3000)
+_SNR_TICKS = (0, 3, 5, 10, 30, 100, 300, 1000, 3000, 10000)
+# A sequential map: the panel runs from 0 up, never diverging about 0.
+SNR_CMAP = "magma"
+
+
+def snr_display(snr: np.ndarray) -> np.ndarray:
+    """The signal-to-noise panel's image: negative values shown as 0 (NaN stays NaN)."""
+    snr = np.asarray(snr, dtype=float)
+    return np.where(np.isfinite(snr), np.clip(snr, 0.0, None), np.nan)
 
 
 def snr_norm(snr: np.ndarray, linear_width: float = 3.0):
     """
-    ``(norm, ticks)`` for the signal-to-noise panel: an asinh stretch, linear
-    within about +-3 so sky noise stays visible, logarithmic beyond it so the
-    arc and the lens core stay apart, up to the 99.5th percentile of |S/N|
-    (or its maximum, if smaller), symmetric about 0 so the diverging map is
-    centred there.
+    ``(norm, ticks)`` for the signal-to-noise panel: from 0 to the 99.5th
+    percentile of the (negatives-clipped) S/N, with an asinh stretch linear
+    within about 3 so sky noise stays visible and logarithmic beyond it so
+    the arc and the lens core stay apart; colorbar ticks 0, 3, 5, 10, 30, ...
     """
     from matplotlib.colors import AsinhNorm
 
-    finite = np.abs(snr[np.isfinite(snr)])
-    top = float(min(np.percentile(finite, 99.5), finite.max())) if finite.size else 10.0
+    shown = snr_display(snr)
+    finite = shown[np.isfinite(shown)]
+    top = float(np.percentile(finite, 99.5)) if finite.size else 10.0
     top = max(top, 2 * linear_width)
-    ticks = [t for t in _SNR_TICKS if abs(t) <= top]
-    return AsinhNorm(linear_width=linear_width, vmin=-top, vmax=top), ticks
+    ticks = [t for t in _SNR_TICKS if t <= top]
+    return AsinhNorm(linear_width=linear_width, vmin=0.0, vmax=top), ticks
 
 
 def _weight_cutout(folder: Path, data_header):
@@ -204,7 +212,55 @@ def _sky_histogram(ax, data, noise, record) -> None:
     ax.legend(fontsize=6.5, loc="upper right", frameon=False)
 
 
-def _footprints(ax, record) -> None:
+def tangent_offsets_arcmin(ra, dec, ra0: float, dec0: float):
+    """
+    Gnomonic (tangent-plane) offsets of ``(ra, dec)`` about ``(ra0, dec0)`` in
+    arcmin: ``(east, north)``, east positive. RA differences enter through
+    sine and cosine, so a field across RA 0/360 stays compact.
+    """
+    ra, dec = np.radians(np.asarray(ra, dtype=float)), np.radians(np.asarray(dec, dtype=float))
+    a0, d0 = np.radians(float(ra0)), np.radians(float(dec0))
+    dra = ra - a0
+    cosc = np.sin(d0) * np.sin(dec) + np.cos(d0) * np.cos(dec) * np.cos(dra)
+    east = np.cos(dec) * np.sin(dra) / cosc
+    north = (np.cos(d0) * np.sin(dec) - np.sin(d0) * np.cos(dec) * np.cos(dra)) / cosc
+    return np.degrees(east) * 60.0, np.degrees(north) * 60.0
+
+
+def _cutout_outline(data_header, cut, scale, ra0, dec0):
+    """
+    The ``data.fits`` outline as tangent-plane offsets: its own WCS and shape
+    when the header is there, else a ``cut`` (ny, nx) rectangle about the target.
+    """
+    if data_header is not None:
+        try:
+            import warnings
+
+            from astropy.wcs import WCS, FITSFixedWarning
+
+            ny, nx = int(data_header["NAXIS2"]), int(data_header["NAXIS1"])
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FITSFixedWarning)
+                w = WCS(data_header).celestial
+            px = np.array([-0.5, nx - 0.5, nx - 0.5, -0.5, -0.5])
+            py = np.array([-0.5, -0.5, ny - 0.5, ny - 0.5, -0.5])
+            ra, dec = w.pixel_to_world_values(px, py)
+            return tangent_offsets_arcmin(ra, dec, ra0, dec0)
+        except Exception:  # noqa: BLE001 - fall back to the recorded shape
+            pass
+    if cut and scale:
+        hy, hx = 0.5 * cut[0] * scale / 60.0, 0.5 * cut[1] * scale / 60.0
+        return np.array([-hx, hx, hx, -hx, -hx]), np.array([-hy, -hy, hy, hy, -hy])
+    return None
+
+
+def _footprints(ax, record, data_header=None) -> None:
+    """
+    Exposure chip outlines about the target on the sky (PyAutoReduce#119,
+    finding 8): tangent-plane offsets, east to the left (the axis is
+    inverted once, on east-positive offsets), and the ``data.fits`` cutout
+    drawn from its own WCS and shape.
+    """
     title = "exposure footprints"
     acquire = record.get("acquire") or {}
     target = record.get("target") or {}
@@ -217,24 +273,23 @@ def _footprints(ax, record) -> None:
 
         colours = list(mcolors.TABLEAU_COLORS.values())
         files = list(dict.fromkeys(f["file"] for f in fps))
-        cosd = np.cos(np.radians(dec0))
         for fp in fps:
             corners = np.asarray(fp.get("corners_radec") or [], dtype=float)
-            if corners.shape[0] < 3:
+            if corners.ndim != 2 or corners.shape[0] < 3:
                 continue
-            dx = -(corners[:, 0] - ra0) * cosd * 60.0
-            dy = (corners[:, 1] - dec0) * 60.0
+            dx, dy = tangent_offsets_arcmin(corners[:, 0], corners[:, 1], ra0, dec0)
             c = colours[files.index(fp["file"]) % len(colours)]
             ax.fill(np.r_[dx, dx[0]], np.r_[dy, dy[0]], fill=False, edgecolor=c, lw=1.0)
         for i, f in enumerate(files):
             ax.plot([], [], color=colours[i % len(colours)], label=f)
-        if cut and scale:
-            h = 0.5 * max(cut) * scale / 60.0
-            ax.plot([-h, h, h, -h, -h], [-h, -h, h, h, -h], "k-", lw=1.2, label="data.fits cutout")
+        outline = _cutout_outline(data_header, cut, scale, ra0, dec0)
+        if outline is not None:
+            ax.plot(outline[0], outline[1], "k-", lw=1.2, label="data.fits cutout")
         ax.plot([0], [0], "k+", ms=8)
         ax.set_aspect("equal")
-        ax.invert_xaxis()
-        ax.set_xlabel("east <- offset (arcmin)", fontsize=8)
+        ax.invert_xaxis()  # east (positive offsets) to the left
+        ax.set_xlabel("<- east   offset (arcmin)", fontsize=8)
+        ax.set_ylabel("north offset (arcmin)", fontsize=8)
         ax.set_title(title, fontsize=10)
         ax.tick_params(labelsize=7)
         ax.legend(fontsize=6, loc="lower left", frameon=False)
@@ -460,8 +515,8 @@ def build_sheet(folder: Path, record: Dict, out_path: Path, *, unrecorded: bool 
             return empty_panel(ax, "signal-to-noise", "needs data.fits and noise_map.fits")
         snr = data / noise_show
         norm, ticks = snr_norm(snr)
-        _image(fig, ax, snr, "signal-to-noise", scale=scale, cmap="RdBu_r", norm=norm, label="data / noise",
-               ticks=ticks)
+        _image(fig, ax, snr_display(snr), "signal-to-noise", scale=scale, cmap=SNR_CMAP, norm=norm,
+               label="data / noise (below 0 shown as 0)", ticks=ticks)
 
     def weight_panel(ax):
         wht = _read_fits(folder / "weight.fits")
@@ -479,7 +534,7 @@ def build_sheet(folder: Path, record: Dict, out_path: Path, *, unrecorded: bool 
     _panel(fig, gs[0, 1], "noise map", noise_panel)
     _panel(fig, gs[0, 2], "signal-to-noise", snr_panel)
     _panel(fig, gs[0, 3], "weight / coverage", weight_panel)
-    _panel(fig, gs[1, 0], "exposure footprints", lambda ax: _footprints(ax, record))
+    _panel(fig, gs[1, 0], "exposure footprints", lambda ax: _footprints(ax, record, data_header))
     _panel(fig, gs[1, 1], "PSF (linear)", lambda ax: _psf_panel(fig, ax, folder, record, log=False))
     _panel(fig, gs[1, 2], "PSF (log)", lambda ax: _psf_panel(fig, ax, folder, record, log=True))
     _panel(fig, gs[1, 3], "blank sky against the noise map", lambda ax: _sky_histogram(ax, data, noise, record))

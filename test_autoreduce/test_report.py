@@ -381,11 +381,75 @@ def test_package_writes_weight_fits_on_the_data_grid(tmp_path):
 
 
 def test_snr_norm_keeps_sky_and_bright_structure():
-    from autoreduce.report.sheet import snr_norm
+    from autoreduce.report.sheet import snr_display, snr_norm
 
     snr = np.concatenate([np.random.default_rng(3).normal(0, 1, 10000), np.linspace(10, 400, 200)])
     norm, ticks = snr_norm(snr)
-    assert norm.vmax > 10 and norm.vmin == -norm.vmax
-    assert 0 in ticks and 10 in ticks and 5 in ticks
-    # Sky noise (|S/N| ~ 1) and the arc (S/N ~ 20) map to distinct colours.
+    # From 0 (negatives shown as 0) to the 99.5th percentile; no negative ticks.
+    assert norm.vmin == 0.0
+    assert norm.vmax == pytest.approx(np.percentile(snr_display(snr), 99.5))
+    assert ticks[:4] == [0, 3, 5, 10] and min(ticks) == 0
+    shown = snr_display(np.array([-5.0, -0.1, 0.0, 2.0, np.nan]))
+    assert np.array_equal(shown[:4], [0.0, 0.0, 0.0, 2.0]) and np.isnan(shown[4])
+    # Sky noise (S/N ~ 1) and the arc (S/N ~ 20 against 100) map to distinct colours.
     assert abs(norm(1.0) - norm(0.0)) > 0.02 and abs(norm(20.0) - norm(100.0)) > 0.05
+
+def _footprint_axes(record, data_header=None):
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from autoreduce.report.sheet import _footprints
+
+    fig, ax = plt.subplots()
+    _footprints(ax, record, data_header)
+    fig.canvas.draw()
+    return fig, ax
+
+
+def test_footprints_put_east_to_the_left():
+    """Finding 8: a chip east of the target (larger RA) is drawn left of it."""
+    import matplotlib.pyplot as plt
+
+    rec = _record()
+    rec["acquire"]["exposure_footprints"] = [
+        {"file": "east_flc.fits", "extver": 1,
+         "corners_radec": [[RA + 0.01, DEC - 0.005], [RA + 0.02, DEC - 0.005],
+                           [RA + 0.02, DEC + 0.005], [RA + 0.01, DEC + 0.005]]}]
+    fig, ax = _footprint_axes(rec)
+    chip = ax.patches[0].get_path().vertices
+    chip_display_x = ax.transData.transform(chip)[:, 0].mean()
+    target_display_x = ax.transData.transform([[0.0, 0.0]])[0, 0]
+    assert chip_display_x < target_display_x
+    plt.close(fig)
+
+
+def test_footprints_wrap_safe_and_rectangular_cutout():
+    import matplotlib.pyplot as plt
+
+    from autoreduce.report.sheet import tangent_offsets_arcmin
+
+    east, north = tangent_offsets_arcmin([359.99, 0.01], [0.0, 0.0], 0.0, 0.0)
+    assert np.allclose(east, [-0.6, 0.6], atol=1e-6) and np.allclose(north, 0.0, atol=1e-9)
+
+    rec = _record()
+    rec["target"]["ra"], rec["target"]["dec"] = 0.001, DEC
+    rec["acquire"]["exposure_footprints"] = [
+        {"file": "a_flc.fits", "extver": 1,
+         "corners_radec": [[359.99, DEC - 0.01], [0.01, DEC - 0.01], [0.01, DEC + 0.01], [359.99, DEC + 0.01]]}]
+    w = WCS(naxis=2)
+    w.wcs.crpix = [141.0, 76.0]
+    w.wcs.crval = [0.001, DEC]
+    w.wcs.cdelt = [-SCALE / 3600, SCALE / 3600]
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    h = w.to_header()
+    h["NAXIS"], h["NAXIS1"], h["NAXIS2"] = 2, 281, 151
+    fig, ax = _footprint_axes(rec, h)
+    chip = ax.patches[0].get_path().vertices
+    assert np.ptp(chip[:, 0]) < 1.5  # arcmin: 0.02 deg wide, not a full revolution
+    (box,) = [line for line in ax.lines if line.get_label() == "data.fits cutout"]
+    bx, by = box.get_data()
+    assert np.ptp(bx) == pytest.approx(281 * SCALE / 60, rel=1e-3)
+    assert np.ptp(by) == pytest.approx(151 * SCALE / 60, rel=1e-3)
+    plt.close(fig)

@@ -34,6 +34,10 @@ _COMMON = dict(
     # gain sizes the Poisson draw only (disclosed in provenance).
     inject_units="Jy",
     e_per_dn=2.0,
+    # Up-the-ramp (calwebb_detector1 ramp fit); DQ bit 2 = SATURATED in the
+    # JWST DQ convention, propagated to the _cal products.
+    up_the_ramp=True,
+    saturation_dq_bits=2,
 )
 
 NIRCAM_SW = register(
@@ -42,6 +46,8 @@ NIRCAM_SW = register(
         mast_instrument_name="NIRCAM/IMAGE",
         native_scale=0.031,
         recommended_final_scale=0.03,
+        # F200W FWHM 0.066" (JWST User Documentation, NIRCam PSF table).
+        expected_psf_fwhm_arcsec=0.07,
         **_COMMON,
     )
 )
@@ -52,6 +58,8 @@ NIRCAM_LW = register(
         mast_instrument_name="NIRCAM/IMAGE",
         native_scale=0.063,
         recommended_final_scale=0.06,
+        # F444W FWHM 0.145" (JWST User Documentation, NIRCam PSF table).
+        expected_psf_fwhm_arcsec=0.15,
         **_COMMON,
     )
 )

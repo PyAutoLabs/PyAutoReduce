@@ -30,5 +30,8 @@ WFC3_UVIS = register(
         # ACS/WFC: 336 = 16 + 64 + 256 (hot, warm, saturated) once two or
         # more exposures overlap.
         dq_bits_rows=((1, 65535, 65535), (2, 336, 336)),
+        # Core FWHM ~0.07-0.08" from F275W to F814W (WFC3 Instrument
+        # Handbook, UVIS PSF FWHM table), plus drizzle broadening.
+        expected_psf_fwhm_arcsec=0.085,
     )
 )

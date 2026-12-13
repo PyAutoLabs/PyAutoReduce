@@ -50,6 +50,9 @@ RECORD_PATH = "autoreduce/maturity.yaml"
 SCHEMA_VERSION = 2
 # Fields of a passed bar's reproduction block, each a non-empty string.
 REPRODUCTION_FIELDS = ("script", "pyautoreduce_revision", "result")
+# Format checks only (PyAutoReduce#121, finding 13): a full commit SHA, and a
+# workspace-relative script under scripts/. No repository is consulted.
+REVISION_PATTERN = re.compile(r"^[0-9a-f]{40}$")
 # Decision-page line per bar: "Bar 1 verdict: <status>" (bar1_stars), "Bar 2 ..." (bar2_lensing).
 VERDICT_LINE = re.compile(r"^Bar ([12]) verdict: (\S+)$")
 BAR_NUMBERS = {"bar1_stars": 1, "bar2_lensing": 2}
@@ -180,6 +183,15 @@ def validate(data: dict) -> List[str]:
                             errors.append(
                                 f"{where} {bar_name}: reproduction.{field} must be a non-empty string"
                             )
+                        elif field == "script":
+                            problem = _script_path_problem(value)
+                            if problem:
+                                errors.append(f"{where} {bar_name}: reproduction.script {problem}")
+                        elif field == "pyautoreduce_revision" and not REVISION_PATTERN.match(value):
+                            errors.append(
+                                f"{where} {bar_name}: reproduction.pyautoreduce_revision must be a "
+                                f"full 40-character lowercase hex commit SHA, not {value!r}"
+                            )
             elif reproduction is not None and not isinstance(reproduction, dict):
                 errors.append(f"{where} {bar_name}: reproduction must be a mapping")
             if ruled is True and (not bar.get("date") or not bar.get("evidence")):
@@ -193,6 +205,25 @@ def validate(data: dict) -> List[str]:
             if not isinstance(bar.get("note"), str):
                 errors.append(f"{where} {bar_name}: note must be a line of text")
     return errors
+
+
+def _script_path_problem(script: str) -> Optional[str]:
+    """
+    Why ``script`` is not an autoreduce_workspace script path, or ``None``:
+    it must be a relative POSIX path starting ``scripts/``, ending ``.py``,
+    with no ``..`` component (format only; existence is not checked).
+    """
+    if "\\" in script:
+        return f"must use forward slashes, not {script!r}"
+    if script.startswith("/") or re.match(r"^[A-Za-z]:", script):
+        return f"must be a relative path under scripts/, not absolute {script!r}"
+    if ".." in script.split("/"):
+        return f"must not contain a '..' component: {script!r}"
+    if not script.startswith("scripts/"):
+        return f"must be an autoreduce_workspace path starting 'scripts/', not {script!r}"
+    if not script.endswith(".py") or script.endswith("/.py"):
+        return f"must be a Python script ending '.py', not {script!r}"
+    return None
 
 
 def _needs_page(row: MaturityRow) -> bool:

@@ -42,6 +42,10 @@ Homepage = "https://github.com/PyAutoLabs/PyAutoReduce"
 [tool.setuptools]
 include-package-data = true
 
+[tool.setuptools.package-data]
+# The maturity record (docs/maturity/README.md) ships with the package.
+autoreduce = ["maturity.yaml"]
+
 [tool.setuptools.packages.find]
 include = ["autoreduce*"]
 exclude = ["docs", "prototypes", "test_autoreduce", "test_autoreduce*"]

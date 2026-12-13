@@ -1,0 +1,114 @@
+# PyAutoReduce maturity record: how far each reduction has been proven.
+#
+# Rules (data-reduction epic, PyAutoReduce#102):
+#   R3  This file is the one maturity record. Every status surface (the
+#       autoreduce_workspace README Status column, instrument-folder banners,
+#       llms.txt) is generated from it by autoreduce_workspace
+#       tools/maturity_surfaces.py. Never hand-edit those surfaces.
+#   R4  Bar verdicts are the human's. A bar is `ruled: true` only once the
+#       human has ruled it, with a date, evidence and a decision page under
+#       docs/maturity/. Until then a status is a proposal.
+#   R7  Nothing is deleted. Unresearched instruments keep their code and
+#       scripts; they just say they are unresearched.
+#
+# Bars: bar1_stars = residuals on stars or other objects are good;
+#       bar2_lensing = used successfully in PyAutoLens, passing lensing metrics.
+# Status: unresearched | in_research | passed | failed.
+# See docs/maturity/README.md for how to change a row.
+
+schema_version: 1
+
+rows:
+  - instrument: hst_acs
+    filter: F814W
+    product: mosaic
+    bar1_stars:
+      status: in_research
+      ruled: false
+      date: 2026-12-12
+      evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f814w.md
+      note: The library has no library-PSF route yet; the 1430 central misfit is still open.
+    bar2_lensing:
+      status: in_research
+      ruled: false
+      date: 2026-12-12
+      evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f814w.md
+      note: The 0946 subhalo is recovered; the default PSF and the lens-core excess are still open.
+
+  - instrument: hst_acs
+    filter: F814W
+    product: exposures
+    bar1_stars:
+      status: unresearched
+      ruled: false
+      date: null
+      evidence: null
+      note: Not yet tested.
+    bar2_lensing:
+      status: unresearched
+      ruled: false
+      date: null
+      evidence: null
+      note: Not yet tested.
+
+  - instrument: hst_wfc3_ir
+    filter: F160W
+    product: mosaic
+    bar1_stars:
+      status: failed
+      ruled: false
+      date: 2026-12-12
+      evidence: Science/development/reduce_hst_f160w/wiki/project/results_summary.md
+      note: Drizzled stars leave 3.6-5.0% core residuals; not publication quality in the reduce_hst_f160w project's own words.
+    bar2_lensing:
+      status: failed
+      ruled: false
+      date: 2026-12-12
+      evidence: Science/development/reduce_hst_f160w/wiki/project/results_summary.md
+      note: Every drizzle leaves a lens-core checkerboard; not publication quality in the reduce_hst_f160w project's own words.
+
+  - instrument: hst_wfc3_ir
+    filter: F160W
+    product: exposures
+    bar1_stars:
+      status: in_research
+      ruled: false
+      date: 2026-12-12
+      evidence: Science/development/reduce_hst_f160w/wiki/project/results_summary.md
+      note: Passes with the project's scripts (0.8% core RMS); not yet with library code.
+    bar2_lensing:
+      status: in_research
+      ruled: false
+      date: 2026-12-12
+      evidence: Science/development/reduce_hst_f160w/wiki/project/results_summary.md
+      note: Fitting the four exposures removes the checkerboard; not yet with library code.
+
+  - instrument: hst_wfc3_uvis
+    filter: any
+    product: mosaic
+    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+
+  - instrument: jwst_nircam
+    filter: any
+    product: mosaic
+    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+
+  - instrument: keck_nirc2
+    filter: any
+    product: mosaic
+    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+
+  - instrument: alma
+    filter: any
+    product: mosaic
+    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+
+  - instrument: surveys
+    filter: any
+    product: mosaic
+    bar1_stars: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}
+    bar2_lensing: {status: unresearched, ruled: false, date: null, evidence: null, note: Not yet tested.}

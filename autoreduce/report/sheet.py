@@ -455,7 +455,8 @@ def _numbers(ax, record) -> None:
     if headline.get("items"):
         lines = []
         for k, v in headline["items"]:
-            lines += textwrap.wrap(f"{k}:", 46) + [f"    {v}"]
+            lines += textwrap.wrap(f"{k}:", 46) + textwrap.wrap(str(v), 46, initial_indent="    ",
+                                                                subsequent_indent="    ")
     elif not record:
         lines = textwrap.wrap("No reduction.json in this folder, so no star tests are recorded.", 46)
     else:

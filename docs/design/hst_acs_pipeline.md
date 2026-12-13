@@ -272,8 +272,9 @@ non-negotiable invariant, whatever the tier: **the delivered PSF is the
 drizzled PSF** — same kernel, pixfrac, scale and orientation as the science
 mosaic. Never pair a native-frame PSF with a drizzled image.
 
-- **Tier 1 — empirical ePSF from field stars** (default when the drizzled
-  field contains enough usable stars): Anderson & King-style effective-PSF
+- **Tier 1 — empirical ePSF from field stars** (`psf_backend="epsf"`, route A;
+  the default before 2026-12-13, now an explicit choice on HST, where the
+  Tier 2 library PSF below is the default): Anderson & King-style effective-PSF
   construction via `photutils.EPSFBuilder` on star cutouts from the final
   mosaic. Star selection: unsaturated, uncrowded, DQ-clean point sources;
   the count and fit residuals go into `reduction.json`.
@@ -339,7 +340,11 @@ mosaic. Never pair a native-frame PSF with a drizzled image.
   into blank exposure copies and drizzles them with the science keywords
   (CR steps off), pixel-centred at the target. Library files are cached once
   (`AUTOREDUCE_STDPSF_DIR` or `<cache>/stdpsf_lib`); offline without a copy is
-  a hard stop. Opt-in; the default `psf_backend` is unchanged.
+  a hard stop. **It is the HST default mosaic PSF** (ruled 2026-12-13,
+  `docs/maturity/psf_default_hst.md`): `TargetSpec.psf_backend=None` resolves
+  to the adapter's `default_psf_backend` ("stdpsf" for ACS/WFC, WFC3/IR,
+  WFC3/UVIS; "epsf" elsewhere), recorded as `psf_backend_source`. Tier 1
+  (`"epsf"`) is an explicit choice on HST.
 - **Not a reduction tier — target-based PSF reconstruction (modelling-stage).**
   Reconstructing the PSF from the *science point sources themselves* — the
   lensed quasar/AGN images, e.g. [PSFr](https://github.com/sibirrer/psfr)

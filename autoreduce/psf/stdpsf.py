@@ -165,8 +165,9 @@ def obtain_library_file(file_name: str, directory: Path, downloader: Callable = 
     path = directory / file_name
     manifest = _read_manifest(directory)
     url = library_url(file_name)
-    how = (f"put {file_name} (from {url}) in {directory}, or point {ENV_DIR} at a "
-           "directory that holds it")
+    how = (f"download {file_name} from {url} into {directory}, or point {ENV_DIR} at a "
+           "directory that holds it, or choose psf_backend='epsf' (the PSF from the "
+           "field's own stars) on the TargetSpec")
     source = "local"
     if not path.exists():
         if _offline():

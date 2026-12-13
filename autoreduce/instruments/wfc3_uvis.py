@@ -34,5 +34,7 @@ WFC3_UVIS = register(
         # broadening); not yet checked against the instrument handbook or
         # measured on data.
         expected_psf_fwhm_arcsec=0.085,
+        # The STScI library PSF is the HST mosaic PSF default (PyAutoReduce#117).
+        default_psf_backend="stdpsf",
     )
 )

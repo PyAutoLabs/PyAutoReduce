@@ -36,5 +36,7 @@ ACS_WFC = register(
         # from a galaxy-contaminated star list (0.1015" after PyAutoReduce#108).
         # 0.11" puts the 30% guard at 0.143".
         expected_psf_fwhm_arcsec=0.11,
+        # The STScI library PSF is the HST mosaic PSF default (PyAutoReduce#117).
+        default_psf_backend="stdpsf",
     )
 )

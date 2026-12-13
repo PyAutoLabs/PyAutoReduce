@@ -236,9 +236,10 @@ def run_star_tests(
 
     # (b) held-out chi-squared
     t = time.time()
-    route_a = (getattr(spec, "psf_backend", "epsf") == "epsf" and not getattr(spec, "psf_from_frames", False)
+    backend = getattr(spec, "psf_backend", None) or getattr(adapter, "default_psf_backend", "epsf")
+    route_a = (backend == "epsf" and not getattr(spec, "psf_from_frames", False)
                and getattr(adapter, "observatory", None) != "keck")
-    library_route = getattr(spec, "psf_backend", "epsf") == "stdpsf" and not getattr(spec, "psf_from_frames", False)
+    library_route = backend == "stdpsf" and not getattr(spec, "psf_from_frames", False)
     try:
         if route_a:
             from ..psf import epsf as epsf_mod

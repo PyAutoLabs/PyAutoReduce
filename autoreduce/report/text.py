@@ -162,6 +162,17 @@ def settings_rows(record: Dict) -> Tuple[List[Tuple], List[Tuple]]:
                 is_default = True
             else:
                 is_default = value is None
+        elif name == "psf_backend":
+            # Per-instrument default (PyAutoReduce#117): "stdpsf" on HST. A
+            # record without psf_backend_source predates it, when "epsf" was
+            # every instrument's default.
+            source = record.get("psf_backend_source")
+            if "psf_backend_source" in record:
+                shown_default = getattr(adapter, "default_psf_backend", "epsf")
+                is_default = source == "adapter" or value is None
+            else:
+                shown_default = "epsf"
+                is_default = value in (None, "epsf")
         else:
             is_default = _norm(value) == _norm(default)
         row = (name, _fmt(value), _fmt(shown_default), SETTING_NOTES.get(name, ""))
@@ -769,7 +780,7 @@ def build_markdown(record: Dict, folder: Path) -> str:
 
 
 _KNOWN_BLOCKS = {
-    "written_at", "software", "target", "instrument", "final_scale_source", "acquire", "align", "drizzle",
+    "written_at", "software", "target", "instrument", "final_scale_source", "psf_backend_source", "acquire", "align", "drizzle",
     "noise", "psf", "validation", "bad_pixel_policy", "package", "sky_frame", "frames", "calibration", "report",
 }
 

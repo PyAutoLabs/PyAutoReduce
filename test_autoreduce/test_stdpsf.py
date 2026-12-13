@@ -285,8 +285,36 @@ class TestWiring:
         with pytest.raises(ValueError, match="psf_backend"):
             TargetSpec(name="x", ra=1.0, dec=1.0, psf_backend="tinytim")
 
-    def test_default_backend_unchanged(self):
-        assert TargetSpec(name="x", ra=1.0, dec=1.0).psf_backend == "epsf"
+    @pytest.mark.parametrize("instrument, expected", [
+        ("acs_wfc", "stdpsf"), ("wfc3_ir", "stdpsf"), ("wfc3_uvis", "stdpsf"),
+        ("nircam_sw", "epsf"), ("nircam_lw", "epsf"), ("nirc2_narrow", "epsf"), ("nirc2_wide", "epsf"),
+    ])
+    def test_default_is_per_instrument(self, instrument, expected):
+        spec = TargetSpec(name="x", ra=1.0, dec=1.0, instrument=instrument)
+        assert spec.psf_backend is None
+        resolved, source = spec.resolve_psf_backend(instruments.get(instrument))
+        assert (resolved.psf_backend, source) == (expected, "adapter")
+
+    def test_explicit_choice_is_kept(self):
+        spec = TargetSpec(name="x", ra=1.0, dec=1.0, instrument="acs_wfc", psf_backend="epsf")
+        resolved, source = spec.resolve_psf_backend(instruments.get("acs_wfc"))
+        assert (resolved.psf_backend, source) == ("epsf", "user")
+
+    def test_report_treats_the_default_per_instrument(self):
+        from autoreduce.report.text import settings_rows
+
+        def diffs(value, source, instrument="acs_wfc"):
+            record = {"instrument": instrument, "target": {"instrument": instrument, "psf_backend": value}}
+            if source != "absent":
+                record["psf_backend_source"] = source
+            return [r[0] for r in settings_rows(record)[0]]
+
+        assert "psf_backend" not in diffs("stdpsf", "adapter")
+        assert "psf_backend" in diffs("epsf", "user")  # route A on HST is now a choice
+        assert "psf_backend" not in diffs("epsf", "adapter", instrument="nircam_sw")
+        # A record from before the per-instrument default: "epsf" was the default then.
+        assert "psf_backend" not in diffs("epsf", "absent")
+        assert "psf_backend" in diffs("stdpsf", "absent")
 
     def test_no_library_instrument_stops_before_download(self, tmp_path):
         from autoreduce.pipeline import reduce_target

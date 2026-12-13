@@ -386,7 +386,7 @@ def test_guard_counts_gaia_stars_towards_min_stars():
 
 def test_refused_guard_raises_in_the_pipeline(tmp_path, monkeypatch):
     """A refused locus is the existing too-few-stars contract, never a PSF
-    built from galaxies."""
+    built from galaxies. Route A only: the HST default (stdpsf) needs no stars."""
     from autoreduce import pipeline as pl
     from autoreduce.psf.epsf import InsufficientStarsError
     from autoreduce.target import TargetSpec
@@ -394,7 +394,7 @@ def test_refused_guard_raises_in_the_pipeline(tmp_path, monkeypatch):
     img = _field(star_xy=STAR_XY[:3])
     w = _wcs()
     header = w.to_header()
-    spec = TargetSpec(name="synthetic", ra=150.0, dec=2.0, final_scale=SCALE)
+    spec = TargetSpec(name="synthetic", ra=150.0, dec=2.0, final_scale=SCALE, psf_backend="epsf")
     ctx = pl._StageContext(
         spec=spec, adapter=_acs(), cache=None, out_dir=tmp_path, work_dir=tmp_path
     )
@@ -404,6 +404,36 @@ def test_refused_guard_raises_in_the_pipeline(tmp_path, monkeypatch):
     ctx.exposures = [exp]
     with pytest.raises(InsufficientStarsError, match="anchored"):
         pl._psf(ctx, img, header)
+
+
+def test_refused_guard_does_not_stop_the_hst_default(tmp_path, monkeypatch):
+    """The HST default (psf_backend=None -> "stdpsf") takes the library PSF
+    even when the field is too star-poor for route A (#117)."""
+    from autoreduce import pipeline as pl
+    from autoreduce.psf import fallback
+    from autoreduce.target import TargetSpec
+
+    img = _field(star_xy=STAR_XY[:3])
+    header = _wcs().to_header()
+    spec = TargetSpec(name="synthetic", ra=150.0, dec=2.0, final_scale=SCALE)
+    ctx = pl._StageContext(spec=spec, adapter=_acs(), cache=None, out_dir=tmp_path, work_dir=tmp_path)
+    assert ctx.spec.psf_backend == "stdpsf"
+    ctx.record["drizzle"] = {"single_exposure_branch": True}
+    exp = tmp_path / "exp_flc.fits"
+    fits.PrimaryHDU(header=fits.Header({"EXPTIME": 400.0})).writeto(exp)
+    ctx.exposures = [exp]
+    called = {}
+
+    def fake_model_psf(exposures, spec, adapter, header, work_dir, **kw):
+        called["stars"] = kw.get("stars")
+        k = np.zeros((21, 21)); k[10, 10] = 1.0
+        f = np.zeros((61, 61)); f[30, 30] = 1.0
+        return k, f, {"method": "stdpsf"}, {"models": {}}
+
+    monkeypatch.setattr(fallback, "model_psf", fake_model_psf)
+    psf, _full = pl._psf(ctx, img, header)
+    assert "stars" in called and ctx.record["psf"]["method"] == "stdpsf"
+    assert ctx.record["psf"]["star_selection"]["guard"] == "refused"
 
 
 # ---------------------------------------------------------------------------

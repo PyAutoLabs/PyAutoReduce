@@ -10,6 +10,7 @@ of median-combining, and the provenance records the branch taken.
 """
 
 import glob
+import os
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -204,9 +205,11 @@ def combine(
     if len(exposures) > 1 and spec.cr_method == "deepcr":
         per_frame_cr = apply_per_frame_cr_masks(exposures, adapter)
     kwargs = drizzle_kwargs_for(spec, adapter, len(exposures))
+    # Absolute before the chdir: the run is inside the scratch dir (PyAutoReduce#119).
+    inputs = [os.path.abspath(p) for p in exposures]
     with chdir_scratch(output_dir) as output_dir:
         astrodrizzle.AstroDrizzle(
-            input=[str(p) for p in exposures],
+            input=inputs,
             output=output_name,
             **kwargs,
         )
@@ -265,9 +268,11 @@ def combine_star_pass(
 
     output_name = f"{spec.name}_{spec.filter_name}_starpass".lower()
     kwargs = star_pass_kwargs_for(spec, adapter, len(exposures))
+    # Absolute before the chdir: the run is inside the scratch dir (PyAutoReduce#119).
+    inputs = [os.path.abspath(p) for p in exposures]
     with chdir_scratch(output_dir) as output_dir:
         astrodrizzle.AstroDrizzle(
-            input=[str(p) for p in exposures],
+            input=inputs,
             output=output_name,
             **kwargs,
         )

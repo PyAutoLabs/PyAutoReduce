@@ -9,6 +9,7 @@ per-chip grid evaluation, pixel-centred placement, the cuts and the record.
 """
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -65,33 +66,55 @@ def _wcs_header():
     return h
 
 
-def _write_exposure(path):
+def _write_exposure(path, exptime=500.0, bunit="ELECTRONS/S", mdrizsky=None, rootname="ia1l00aaq"):
     from astropy.io import fits
 
     primary = fits.PrimaryHDU()
-    primary.header["ROOTNAME"] = "ia1l00aaq"
+    primary.header["ROOTNAME"] = rootname
     primary.header["EXPSTART"] = 55174.0
+    primary.header["EXPTIME"] = exptime
     sci_h = _wcs_header()
-    sci_h["BUNIT"] = "ELECTRONS/S"
+    sci_h["BUNIT"] = bunit
+    if mdrizsky is not None:
+        sci_h["MDRIZSKY"] = mdrizsky
     hdus = [primary,
             fits.ImageHDU(np.zeros(SHAPE, np.float32), header=sci_h, name="SCI", ver=1),
-            fits.ImageHDU(np.ones(SHAPE, np.float32), name="ERR", ver=1),
+            fits.ImageHDU(np.full(SHAPE, 7.0, np.float32), name="ERR", ver=1),
             fits.ImageHDU(np.full(SHAPE, 4096, np.int16), name="DQ", ver=1)]
     fits.HDUList(hdus).writeto(path)
     return path
 
 
+READ_NOISE = 5.0
+
+
 def _identity_drizzle(input, output, **kwargs):
-    """Equal scale, pixfrac 1 on the exposure's own grid: the drizzle is the sum of the inputs."""
+    """
+    A stand-in for AstroDrizzle at equal scale, pixfrac 1 on the exposure's own
+    grid: the ``final_units="cps"`` IVM-weighted mean of the inputs, built as
+    drizzlepac builds it (``imageObject.buildIVMmask``): count rate = SCI /
+    EXPTIME for electron-valued SCI, SCI for e-/s; weight = EXPTIME**2 /
+    (sky + readnoise**2) with flat = 1 and no dark, where the sky is the
+    chip's MDRIZSKY when ``skysub=False`` and what the sky step measures on
+    the (blank) frame, ~0, otherwise.
+    """
     from astropy.io import fits
 
-    total, header = None, None
+    num = den = header = None
     for p in input:
         with fits.open(p) as hdul:
             data = np.asarray(hdul["SCI", 1].data, dtype=float)
             header = hdul["SCI", 1].header.copy()
-        total = data if total is None else total + data
-    fits.PrimaryHDU(total.astype(np.float32), header=header).writeto(f"{output}_drz_sci.fits")
+            exptime = float(hdul[0].header["EXPTIME"])
+        electrons = header.get("BUNIT", "").upper() == "ELECTRONS"
+        rate = data / exptime if electrons else data
+        sky = float(header.get("MDRIZSKY", 0.0)) if kwargs.get("skysub", True) is False else 0.0
+        if not electrons:
+            sky *= exptime
+        w = exptime ** 2 / (sky + READ_NOISE ** 2)
+        num = w * rate if num is None else num + w * rate
+        den = w if den is None else den + w
+    fits.PrimaryHDU((num / den).astype(np.float32), header=header).writeto(f"{output}_drz_sci.fits")
 
 
 @pytest.fixture
@@ -163,6 +186,64 @@ class TestDrizzledGrid:
         assert (fits.getdata(exposure, ("DQ", 1)) == 4096).all()  # the input is never written
         copy = tmp_path / "work" / "frames" / exposure.name
         assert (fits.getdata(copy, ("DQ", 1)) == 0).all()
+
+    def test_unequal_exposures_weighted_as_the_science_drizzle(self, tmp_path):
+        """
+        PyAutoReduce#119 (second Astra review, finding 1): a 100 s and a 1000 s
+        electron-valued exposure with different PSFs and skies give the kernel
+        the science mosaic's IVM-weighted mean of their PSFs, not a mix that
+        over-weights the short exposure (a common injected count) or ignores
+        the sky (a re-measured blank-frame sky).
+        """
+        from astropy.wcs import WCS
+
+        t = {"a_flt.fits": 100.0, "b_flt.fits": 1000.0}
+        sky = {"a_flt.fits": 60.0, "b_flt.fits": 600.0}  # electrons: sky grows with exposure time
+        sigma = {"a_flt.fits": 1.0, "b_flt.fits": 1.8}
+        paths = [_write_exposure(tmp_path / n, exptime=t[n], bunit="ELECTRONS", mdrizsky=sky[n],
+                                 rootname=n[:1]) for n in t]
+        lib = {"xgrid": np.array([0, 507, 1014]), "ygrid": np.array([0, 507, 1014])}
+        models = {n: stdpsf.chip_model(np.repeat(_gaussian_epsf(sigma[n])[None], 9, axis=0), lib, 1, 1)
+                  for n in t}
+        spec = TargetSpec(name="synth", ra=CRVAL[0], dec=CRVAL[1], instrument="wfc3_ir", filter_name="F160W",
+                          final_scale=SCALE, final_pixfrac=1.0)
+        cx, cy = 600, 400
+        radec = tuple(float(v) for v in WCS(_wcs_header()).pixel_to_world_values(cx, cy))
+        mosaic, records, kwargs = stdpsf.drizzle_library_psf(
+            paths, spec, instruments.get("wfc3_ir"), _wcs_header(), lambda name, ext: models[name], radec,
+            tmp_path / "work", drizzle_fn=_identity_drizzle)
+        kernel = stdpsf._cut(mosaic, cx, cy, (41, 41))
+
+        r = np.arange(41) - 20
+        yy, xx = np.meshgrid(r, r, indexing="ij")
+        w = {n: t[n] ** 2 / (sky[n] + READ_NOISE ** 2) for n in t}
+        expected = sum(w[n] * np.exp(-(xx ** 2 + yy ** 2) / (2 * sigma[n] ** 2)) / (2 * np.pi * sigma[n] ** 2)
+                       for n in t) / sum(w.values())
+        expected /= expected.sum()
+        assert np.abs(kernel - expected).max() < 1e-4 * expected.max()
+        assert kwargs["skysub"] is False
+        injected = {rec["file"]: rec["injected"] for rec in records}
+        assert injected["b_flt.fits"] == pytest.approx(10 * injected["a_flt.fits"])
+        assert {rec["file"]: rec["mdrizsky"] for rec in records} == sky
+        # ERR is kept: the ERR weight type would match the science weights too.
+        from astropy.io import fits
+        assert (fits.getdata(tmp_path / "work" / "frames" / "a_flt.fits", ("ERR", 1)) == 7.0).all()
+
+    def test_relative_work_dir(self, ir_setup, monkeypatch):
+        """Finding 6: a relative work_dir still finds its copies after the chdir into the drizzle dir."""
+        spec, exposure, tmp_path = ir_setup
+        monkeypatch.chdir(tmp_path)
+        seen = []
+
+        def drizzle(input, output, **kwargs):
+            seen.extend(input)
+            _identity_drizzle(input, output, **kwargs)
+
+        psf, *_ = stdpsf.build_stdpsf(
+            [exposure.relative_to(tmp_path)], spec, instruments.get("wfc3_ir"), _wcs_header(),
+            "output/synth/work/stdpsf", cache_root=tmp_path / "cache", drizzle_fn=drizzle)
+        assert psf.sum() == pytest.approx(1.0)
+        assert all(Path(p).is_absolute() and Path(p).exists() for p in seen)
 
     def test_grid_mismatch_is_an_error(self, ir_setup):
         spec, exposure, tmp_path = ir_setup
@@ -336,3 +417,30 @@ class TestWiring:
                                                              "blend": {"a": 5, "b": 6, "w": 0.4}}}}
         text = "\n".join(_psf_section({"psf": psf}))
         assert "STDPBF_ACSWFC_F814W_SM3.fits" in text and "j9op14ohq_flc.fits" in text and "5.4" in text
+
+
+class TestRelativePaths:
+    """Finding 6: the science and star-pass drizzles run inside their scratch dir with absolute inputs."""
+
+    @pytest.mark.parametrize("star_pass", [False, True])
+    def test_combine_passes_absolute_inputs(self, tmp_path, monkeypatch, star_pass):
+        from astropy.io import fits
+        from drizzlepac import astrodrizzle
+
+        from autoreduce.drizzle import combine
+
+        exposure = _write_exposure(tmp_path / "ia1l00aaq_flt.fits")
+        monkeypatch.chdir(tmp_path)
+        seen = []
+
+        def fake(input, output, **kwargs):
+            seen.extend(input)
+            for suffix in ("_drz_sci.fits", "_drz_wht.fits"):
+                fits.PrimaryHDU(np.ones((20, 20), np.float32)).writeto(f"{output}{suffix}")
+
+        monkeypatch.setattr(astrodrizzle, "AstroDrizzle", fake)
+        spec = TargetSpec(name="synth", ra=CRVAL[0], dec=CRVAL[1], instrument="wfc3_ir", filter_name="F160W")
+        adapter = instruments.get("wfc3_ir")
+        run = combine.combine_star_pass if star_pass else combine.combine
+        run([Path("ia1l00aaq_flt.fits")], spec, adapter, Path("output/work"))
+        assert len(seen) == 1 and Path(seen[0]).is_absolute() and Path(seen[0]).samefile(exposure)

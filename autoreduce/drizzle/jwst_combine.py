@@ -10,6 +10,7 @@ normalizes it to the package's internal contract — standalone ``sci``/``wht``/
 stage (noise, psf, package) is backend-agnostic.
 """
 
+import os
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -35,9 +36,11 @@ def combine(
     from ._common import chdir_scratch, combine_provenance
 
     product_name = f"{spec.name}_{spec.filter_name}".lower()
+    # Absolute before the chdir: the association is read inside the scratch dir.
+    inputs = [os.path.abspath(p) for p in exposures]
     with chdir_scratch(output_dir) as output_dir:
         asn = asn_from_list(
-            [str(p) for p in exposures], rule=DMS_Level3_Base,
+            inputs, rule=DMS_Level3_Base,
             product_name=product_name,
         )
         asn_path = output_dir / f"{product_name}_asn.json"

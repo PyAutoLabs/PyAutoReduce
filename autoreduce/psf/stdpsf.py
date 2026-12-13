@@ -27,12 +27,17 @@ focus levels). The route:
    it. An exposure with no usable star takes the median fitted focus of the
    others; with no usable star on any exposure the fixed-focus STDPSF of the
    same epoch is used instead, and the record says so.
-4. **Drizzle.** A unit point source is rendered at the mosaic pixel centre
-   nearest the target on blank copies of the exposures (SCI = the point,
-   ERR = 1, DQ kept with the cosmic-ray bit cleared) and drizzled with the
-   science run's own keywords (pixfrac, scale, kernel, rotation and grid) with
-   the cosmic-ray steps off (:func:`autoreduce.drizzle.combine.star_pass_kwargs_for`).
-   The output grid must equal the science grid. Because the point sits on a
+4. **Drizzle.** A point source of one common count rate is rendered at the
+   mosaic pixel centre nearest the target on blank copies of the exposures
+   (SCI = the point: rate x EXPTIME for electron-valued ACS/UVIS chips, the
+   rate itself for e-/s WFC3/IR chips; ERR, the MDRIZSKY sky record and DQ
+   kept, with the cosmic-ray bit cleared) and drizzled with the science run's
+   own keywords (pixfrac, scale, kernel, rotation and grid) with the
+   cosmic-ray steps and the sky step off
+   (:func:`autoreduce.drizzle.combine.star_pass_kwargs_for`, ``skysub=False``),
+   so every exposure enters with the weight it has in the science mosaic
+   (see :func:`drizzle_library_psf`). The output grid must equal the science
+   grid. Because the point sits on a
    pixel centre the cuts need no recentring: ``psf.fits`` and
    ``psf_full.fits`` are the centred cuts, each normalised to unit sum.
 
@@ -459,12 +464,51 @@ def _check_same_grid(psf_header, sci_header) -> None:
         )
 
 
+# The common count rate (e-/s) of the rendered point. Its value is irrelevant
+# (the cut is renormalised); what matters is that every exposure sees the same
+# rate, as a real star's is.
+INJECT_RATE = 1.0e3
+
+
+def _electron_valued(sci_header) -> bool:
+    """ACS/WFC and WFC3/UVIS calibrated SCI arrays are electrons; WFC3/IR is e-/s."""
+    return str(sci_header.get("BUNIT", "")).strip().upper() == "ELECTRONS"
+
+
 def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callable, radec, work_dir,
                         drizzle_fn: Callable = None):
     """
-    Render a unit point at ``radec`` on blank copies of ``exposures`` with
+    Render a point at ``radec`` on blank copies of ``exposures`` with
     ``models_for(file name, extver)`` and drizzle them with the science
-    keywords, CR steps off. Returns ``(mosaic, frame records, kwargs)``.
+    keywords, CR and sky steps off. Returns ``(mosaic, frame records, kwargs)``.
+
+    **Exposure weighting (PyAutoReduce#119, second Astra review, finding 1).**
+    The kernel must weight each exposure as the science mosaic does, or a
+    short and a long exposure with different focus or sub-pixel phase blend
+    in the wrong proportions (renormalising the cut cancels only a factor
+    common to all exposures). Two things set an exposure's share of
+    AstroDrizzle's ``final_units="cps"`` weighted mean:
+
+    - *The value it contributes.* A real star has one count rate. AstroDrizzle
+      divides electron-valued SCI (ACS, UVIS) by EXPTIME and takes e-/s SCI
+      (IR) as it is, so the point is injected as ``INJECT_RATE x EXPTIME``
+      electrons on ACS/UVIS chips and ``INJECT_RATE`` e-/s on IR chips.
+    - *Its weight.* With ``final_wht_type="IVM"`` and no user IVM files,
+      drizzlepac (``imageObject.buildIVMmask``, checked in 3.x) does **not**
+      read the ERR array. It builds ``IVM = flat**2 / (dark + sky * flat +
+      readnoise**2)`` from the flat-field reference file named in the header,
+      the header dark current and read noise, and ``sky = subtractedSky``
+      (the MDRIZSKY the sky step subtracted; times the exposure time for e-/s
+      data); masks it with the DQ bits; and scales it by
+      ``wt_scl = EXPTIME**2 / scale**4``. The blank copies keep their headers
+      (flat, dark, read noise, EXPTIME) and the science run's MDRIZSKY, but
+      the sky step would re-measure a sky of ~0 on a blank frame and so
+      over-weight exposures with a bright sky. The sky step is therefore
+      off (``skysub=False``): drizzlepac then takes ``subtractedSky`` from each
+      chip's MDRIZSKY (the science value) and subtracts nothing from the blank
+      SCI. ERR is kept unchanged, so an ``ERR`` weight type would match too.
+      The CR bit is cleared and treated as good (the star pass's rule), so
+      only CR-masked pixels carry a different weight from the science mosaic.
     """
     import warnings
 
@@ -474,7 +518,9 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     from ..drizzle import combine as combine_mod
     from ..drizzle._common import chdir_scratch
 
-    work_dir = Path(work_dir)
+    # Absolute paths before chdir_scratch: AstroDrizzle runs inside the drizzle
+    # directory, where a relative work_dir points somewhere else (finding 6).
+    work_dir = Path(os.path.abspath(work_dir))
     frames_dir, drz_dir = work_dir / "frames", work_dir / "drizzle"
     for d in (frames_dir, drz_dir):
         if d.exists():
@@ -486,24 +532,36 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
         shutil.copy2(src, dst)
         with fits.open(dst, mode="update") as hdul, warnings.catch_warnings():
             warnings.simplefilter("ignore", FITSFixedWarning)
+            exptime = hdul[0].header.get("EXPTIME")
             for hdu in [h for h in hdul if h.name == "SCI"]:
                 ext = int(hdu.ver)
                 w = WCS(hdu.header, fobj=hdul)
                 x, y = (float(v) for v in w.all_world2pix(np.asarray([radec], dtype=float), 0)[0])
                 img, total = render_point(models_for(dst.name, ext), hdu.data.shape, x, y)
-                # Electrons (ACS, UVIS) or e-/s (IR): the scale is irrelevant
-                # (the cut is renormalised); it only keeps the values well clear of zero.
-                inject = 1.0e6 if "ELECTRONS" == str(hdu.header.get("BUNIT", "")).upper() else 1.0e3
+                if _electron_valued(hdu.header):
+                    if exptime is None or not float(exptime) > 0:
+                        raise RuntimeError(
+                            f"{dst.name}: electron-valued SCI without a positive EXPTIME; the "
+                            "library PSF cannot be weighted like the science exposure")
+                    inject = INJECT_RATE * float(exptime)
+                else:
+                    inject = INJECT_RATE
                 hdu.data = (img * inject).astype(np.float32)
-                hdul["ERR", ext].data = np.ones_like(hdul["ERR", ext].data)
                 dq = hdul["DQ", ext].data
                 hdul["DQ", ext].data = (dq & ~np.int64(CR_BIT)).astype(dq.dtype)
                 if total > 0:
-                    records.append({"file": dst.name, "extver": ext, "x": x, "y": y, "rendered_sum": total})
+                    sky = hdu.header.get("MDRIZSKY")
+                    records.append({"file": dst.name, "extver": ext, "x": x, "y": y, "rendered_sum": total,
+                                    "exptime": None if exptime is None else float(exptime),
+                                    "injected": float(inject),
+                                    "mdrizsky": None if sky is None else float(sky)})
         copies.append(dst)
     if not records:
         raise RuntimeError("the target falls on no exposure chip; no library PSF can be rendered")
     kwargs = combine_mod.star_pass_kwargs_for(spec, adapter, len(copies))
+    # The science sky record (MDRIZSKY) stays the IVM sky term; a blank
+    # frame's sky is never re-measured (see the docstring).
+    kwargs["skysub"] = False
     output_name = f"{spec.name}_stdpsf".lower()
     if drizzle_fn is None:
         from drizzlepac import astrodrizzle

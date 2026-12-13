@@ -1,0 +1,389 @@
+"""
+Route A star identity (PyAutoReduce#97, #108): Gaia DR3 prior, cached query,
+quiet offline fallback, anchored stellar locus and its guard, ring-aware
+crowding and the up-the-ramp saturation path.
+
+Synthetic fields only; no test touches the network (conftest sets
+AUTOREDUCE_OFFLINE, and the query function is monkeypatched where a query is
+the point).
+"""
+
+import dataclasses
+import sys
+
+import numpy as np
+import pytest
+from astropy.io import fits
+from astropy.table import Table
+from astropy.wcs import WCS
+
+from autoreduce import instruments
+from autoreduce.psf import star_identity as si
+from autoreduce.psf import stars as stars_mod
+from autoreduce.psf.epsf import MIN_STARS
+
+SCALE = 0.05  # arcsec / pix, the ACS-like synthetic grid
+N = 600
+GRID = [(80 + i * 110, 80 + j * 110) for j in range(5) for i in range(5)]
+STAR_XY = [(x + 0.3, y - 0.2) for x, y in GRID[:10]]
+GALAXY_XY = [(float(x), float(y)) for x, y in GRID[10:]]
+
+
+def _moffat(xx, yy, x0, y0, fwhm, amp, beta=2.5):
+    a = fwhm / (2.0 * np.sqrt(2.0 ** (1.0 / beta) - 1.0))
+    return amp * (1.0 + ((xx - x0) ** 2 + (yy - y0) ** 2) / a**2) ** (-beta)
+
+
+def _wcs(scale=SCALE):
+    w = WCS(naxis=2)
+    w.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    w.wcs.crval = [150.0, 2.0]
+    w.wcs.crpix = [N / 2, N / 2]
+    w.wcs.cdelt = [-scale / 3600.0, scale / 3600.0]
+    return w
+
+
+def _field(star_xy=STAR_XY, galaxy_xy=GALAXY_XY, star_amp=400.0, star_fwhm=2.0, seed=1):
+    """Stars (Moffat FWHM 2 px = 0.10") and compact galaxies (FWHM 3.5 px)."""
+    rng = np.random.default_rng(seed)
+    yy, xx = np.indices((N, N), dtype=float)
+    img = rng.normal(0.0, 1.0, (N, N))
+    amps = np.broadcast_to(np.asarray(star_amp, dtype=float), (len(star_xy),))
+    for (x, y), a in zip(star_xy, amps):
+        img += _moffat(xx, yy, x, y, star_fwhm, a)
+    for x, y in galaxy_xy:
+        img += _moffat(xx, yy, x, y, 3.5, 150.0)
+    return img
+
+
+def _gaia_table(wcs, xy, g=19.0):
+    """A Gaia-like table (cache format) at the given pixel positions."""
+    ra, dec = wcs.pixel_to_world_values(
+        np.array([p[0] for p in xy]), np.array([p[1] for p in xy])
+    )
+    n = len(xy)
+    return Table(
+        {
+            "source_id": np.arange(n, dtype=np.int64) + 1,
+            "ra": ra,
+            "dec": dec,
+            "phot_g_mean_mag": np.full(n, g),
+            "parallax": np.full(n, 0.5),
+            "pmra": np.full(n, -4.0),
+            "pmdec": np.full(n, -6.0),
+            "pmra_error": np.full(n, 0.3),
+            "pmdec_error": np.full(n, 0.3),
+            "astrometric_params_solved": np.full(n, 31, dtype=np.int16),
+            "astrometric_excess_noise_sig": np.full(n, 0.5),
+            "ruwe": np.full(n, 1.0),
+        }
+    )
+
+
+def _acs():
+    return instruments.get("acs_wfc")
+
+
+def _select(img, adapter, cache_dir, exposures=(), peak_max=None, scale=SCALE, wcs=None):
+    return si.select_stars(
+        img,
+        wcs if wcs is not None else _wcs(scale),
+        stars_mod.StarSelection(),
+        target_xy=(-1000.0, -1000.0),
+        adapter=adapter,
+        pixel_scale=scale,
+        peak_max=peak_max,
+        min_stars=MIN_STARS,
+        exposures=exposures,
+        cache_dir=cache_dir,
+    )
+
+
+def _xy(table):
+    return {
+        (round(float(x)), round(float(y)))
+        for x, y in zip(table["xcentroid"], table["ycentroid"])
+    }
+
+
+def _expected(xy):
+    return {(round(x), round(y)) for x, y in xy}
+
+
+# ---------------------------------------------------------------------------
+# Gaia prior and cache
+
+
+def test_gaia_prior_keeps_the_stars_and_drops_the_galaxies(tmp_path):
+    img = _field()
+    # Gaia's reference epoch differs from the observation; no epoch is given
+    # here, so positions are used as cached.
+    _gaia_table(_wcs(), STAR_XY).write(tmp_path / si.CACHE_NAME, format="ascii.ecsv")
+    table, rec = _select(img, _acs(), tmp_path)
+    assert rec["reference"] == "gaia"
+    assert rec["gaia"]["source"] == "cache"
+    assert rec["n_gaia"] == len(STAR_XY)
+    assert rec["n_gaia_usable"] == len(STAR_XY)
+    assert _xy(table) == _expected(STAR_XY)
+
+
+def test_gaia_galaxies_are_not_stars():
+    """The documented point-source filter: 2-parameter solutions and noisy,
+    non-moving sources are dropped; a missing column cannot reject."""
+    t = _gaia_table(_wcs(), STAR_XY[:4])
+    t["astrometric_params_solved"][1] = 3  # 2-parameter solution
+    t["astrometric_excess_noise_sig"][2] = 8.0  # extended: large excess noise...
+    t["pmra"][2], t["pmdec"][2] = 0.1, 0.1  # ...and not moving
+    t["astrometric_excess_noise_sig"][3] = 8.0  # noisy but clearly moving: a star
+    assert si.point_sources(t).tolist() == [True, False, False, True]
+    minimal = t["ra", "dec", "phot_g_mean_mag"]
+    assert si.point_sources(minimal).all()
+
+
+def test_offline_without_cache_falls_back_quietly(tmp_path):
+    img = _field()
+    table, info = si.gaia_stars(_wcs(), img.shape, tmp_path)
+    assert table is None and info["source"] is None
+    assert "offline" in info["reason"]
+    stars, rec = _select(img, _acs(), tmp_path)
+    assert rec["reference"] == "locus"
+    assert "offline" in rec["reason"]
+    assert not (tmp_path / si.CACHE_NAME).exists()
+
+
+def test_missing_astroquery_falls_back_quietly(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+    monkeypatch.setitem(sys.modules, "astroquery.gaia", None)  # import fails
+    img = _field()
+    table, info = si.gaia_stars(_wcs(), img.shape, tmp_path)
+    assert table is None
+    assert "astroquery unavailable" in info["reason"]
+    _, rec = _select(img, _acs(), tmp_path)
+    assert rec["reference"] == "locus" and "astroquery" in rec["reason"]
+
+
+def test_network_error_falls_back_quietly(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+
+    def boom(*a, **k):
+        raise ConnectionError("no route to host")
+
+    monkeypatch.setattr(si, "_query_gaia", boom)
+    table, info = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert table is None and "ConnectionError" in info["reason"]
+
+
+def test_query_is_cached_and_reused(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOREDUCE_OFFLINE", raising=False)
+    calls = []
+
+    def fake_query(ra, dec, radius, timeout_s):
+        calls.append((ra, dec, radius))
+        return _gaia_table(_wcs(), STAR_XY)
+
+    monkeypatch.setattr(si, "_query_gaia", fake_query)
+    first, info1 = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert info1["source"] == "query" and len(calls) == 1
+    assert (tmp_path / si.CACHE_NAME).exists()
+    # The cone covers the footprint: centre near the grid centre, radius at
+    # least the half-diagonal.
+    ra, dec, radius = calls[0]
+    assert radius >= 0.5 * np.hypot(N, N) * SCALE / 3600.0
+    second, info2 = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert info2["source"] == "cache" and len(calls) == 1
+    assert len(second) == len(first)
+    # An offline rerun still reads the cache.
+    monkeypatch.setenv("AUTOREDUCE_OFFLINE", "1")
+    third, info3 = si.gaia_stars(_wcs(), (N, N), tmp_path)
+    assert info3["source"] == "cache" and len(third) == len(first)
+
+
+def test_match_candidates_measures_a_bulk_offset():
+    rng = np.random.default_rng(3)
+    truth = rng.uniform(50, 550, (12, 2))
+    gaia = truth - np.array([4.0, -3.0])  # WCS off by (4, -3) px
+    cand = np.vstack([truth, rng.uniform(50, 550, (30, 2))])
+    ci, gi, info = si.match_candidates(cand, gaia, radius_pix=1.5, search_radius_pix=10.0)
+    assert sorted(ci.tolist()) == list(range(12))
+    assert np.allclose(info["offset_pix"], [4.0, -3.0], atol=0.2)
+    # Without the offset search nothing matches within 1.5 px.
+    ci0, _, _ = si.match_candidates(cand, gaia, radius_pix=1.5)
+    assert ci0.size == 0
+
+
+def test_proper_motion_is_propagated_to_the_epoch():
+    w = _wcs()
+    t = _gaia_table(w, [(300.0, 300.0)])
+    t["pmra"][0], t["pmdec"][0] = 0.0, 500.0  # mas/yr
+    x0, y0 = si.gaia_pixel_positions(t, w, epoch=None)
+    x1, y1 = si.gaia_pixel_positions(t, w, epoch=si.GAIA_EPOCH - 10.0)
+    # 10 yr x 0.5"/yr = 5" = 100 px south at 0.05"/px
+    assert abs(x1[0] - x0[0]) < 0.01
+    assert y1[0] - y0[0] == pytest.approx(-100.0, abs=0.1)
+
+
+# ---------------------------------------------------------------------------
+# Anchored locus and guard
+
+
+def test_locus_anchored_on_expected_fwhm_rejects_a_galaxy_dominated_population(tmp_path):
+    """15 compact galaxies outnumber 10 stars: the field's own locus sits on
+    the galaxies, the anchored locus keeps only the stars, and the guard
+    records the broad field locus."""
+    img = _field()
+    table, rec = _select(img, _acs(), tmp_path)
+    assert rec["reference"] == "locus"
+    assert _xy(table) == _expected(STAR_XY)
+    assert rec["guard"] == "broad_recorded"
+    assert rec["locus"]["field_over_expected"] > 1.3
+    assert rec["locus_fwhm_arcsec"] == pytest.approx(2.0 * SCALE, rel=0.05)
+
+
+def test_field_median_locus_would_have_kept_the_galaxies(tmp_path):
+    """The defect being fixed: the unanchored (field) locus keeps them all."""
+    img = _field()
+    adapter = dataclasses.replace(_acs(), expected_psf_fwhm_arcsec=None)
+    table, rec = _select(img, adapter, tmp_path)
+    assert rec["guard"] == "unanchored"
+    assert len(table) == len(STAR_XY) + len(GALAXY_XY)
+
+
+def test_gaia_stars_are_kept_by_the_locus_when_too_few_for_the_gaia_route(tmp_path):
+    """Three Gaia stars (< MIN_STARS) are kept even off the anchored locus."""
+    broad = [(x, y) for x, y in GALAXY_XY[:3]]
+    img = _field()
+    _gaia_table(_wcs(), broad).write(tmp_path / si.CACHE_NAME, format="ascii.ecsv")
+    table, rec = _select(img, _acs(), tmp_path)
+    assert rec["reference"] == "locus"
+    assert "3 usable Gaia DR3 stars" in rec["reason"]
+    assert rec["n_gaia_selected"] == 3
+    assert _xy(table) == _expected(STAR_XY) | _expected(broad)
+
+
+@pytest.mark.parametrize(
+    "fwhm, guard",
+    [
+        ([2.0] * 10 + [2.3] * 5, "ok"),
+        ([2.0] * 9 + [3.5] * 15, "broad_recorded"),
+        ([2.0] * 3 + [3.5] * 20, "refused"),
+    ],
+)
+def test_guard(fwhm, guard):
+    keep, rec = si.locus_fallback(np.array(fwhm), 0.10, SCALE, MIN_STARS)
+    assert rec["guard"] == guard
+    assert rec["max_fwhm_arcsec"] == pytest.approx(0.13)
+    assert keep.sum() == sum(f <= 2.6 for f in fwhm)
+
+
+def test_guard_counts_gaia_stars_towards_min_stars():
+    fwhm = np.array([2.0] * 5 + [3.5] * 20)
+    always = np.zeros(fwhm.size, dtype=bool)
+    always[5:8] = True
+    keep, rec = si.locus_fallback(fwhm, 0.10, SCALE, MIN_STARS, always_keep=always)
+    assert keep.sum() == 8 and rec["guard"] != "refused"
+
+
+def test_refused_guard_raises_in_the_pipeline(tmp_path, monkeypatch):
+    """A refused locus is the existing too-few-stars contract, never a PSF
+    built from galaxies."""
+    from autoreduce import pipeline as pl
+    from autoreduce.psf.epsf import InsufficientStarsError
+    from autoreduce.target import TargetSpec
+
+    img = _field(star_xy=STAR_XY[:3])
+    w = _wcs()
+    header = w.to_header()
+    spec = TargetSpec(name="synthetic", ra=150.0, dec=2.0, final_scale=SCALE)
+    ctx = pl._StageContext(
+        spec=spec, adapter=_acs(), cache=None, out_dir=tmp_path, work_dir=tmp_path
+    )
+    ctx.record["drizzle"] = {"single_exposure_branch": True}
+    exp = tmp_path / "exp_flc.fits"
+    fits.PrimaryHDU(header=fits.Header({"EXPTIME": 400.0})).writeto(exp)
+    ctx.exposures = [exp]
+    with pytest.raises(InsufficientStarsError, match="anchored"):
+        pl._psf(ctx, img, header)
+
+
+# ---------------------------------------------------------------------------
+# Crowding and the up-the-ramp saturation path
+
+
+def test_ring_detections_do_not_crowd_out_their_star():
+    x = np.array([100.0, 110.0, 117.0, 300.0, 310.0])
+    y = np.array([100.0, 100.0, 100.0, 300.0, 300.0])
+    peak = np.array([1000.0, 5.0, 3.0, 100.0, 80.0])
+    keep = stars_mod.reject_crowded(x, y, 25.0, peak=peak, neighbour_peak_ratio=0.05)
+    # The bright star survives its faint ring detections; the ring detections
+    # are dropped (the star is their neighbour); a real pair is dropped.
+    assert keep.tolist() == [True, False, False, False, False]
+    old = stars_mod.reject_crowded(x, y, 25.0)
+    assert not old.any()
+
+
+def _flt(path, wcs, saturated_xy=(), bits=256):
+    sci = fits.ImageHDU(np.zeros((N, N), np.float32), header=wcs.to_header(), name="SCI")
+    dq = np.zeros((N, N), np.int16)
+    for x, y in saturated_xy:
+        dq[int(round(y)), int(round(x))] = bits
+    hdul = fits.HDUList(
+        [fits.PrimaryHDU(), sci, fits.ImageHDU(dq, header=wcs.to_header(), name="DQ")]
+    )
+    hdul[1].header["EXTVER"] = 1
+    hdul[2].header["EXTVER"] = 1
+    hdul.writeto(path)
+    return path
+
+
+def test_up_the_ramp_keeps_bright_unsaturated_stars_and_reads_saturation_from_dq(tmp_path):
+    """Up-the-ramp: stars brighter than the old full-well rate cut are kept,
+    and only the star whose core is DQ-flagged saturated is removed."""
+    bright = 3000.0
+    img = _field(galaxy_xy=[], star_amp=bright)
+    peak_max = 0.5 * bright  # the old rate cut rejects every star
+    old = stars_mod.find_stars(img, stars_mod.StarSelection(), (-1000.0, -1000.0), peak_max)
+    assert old is None or len(old) == 0
+
+    ir_like = dataclasses.replace(
+        instruments.get("wfc3_ir"), expected_psf_fwhm_arcsec=2.0 * SCALE
+    )
+    w = _wcs()
+    flagged = STAR_XY[0]
+    flt = _flt(tmp_path / "x_flt.fits", w, saturated_xy=[flagged], bits=2048)
+    table, rec = _select(img, ir_like, tmp_path, exposures=[flt], peak_max=peak_max)
+    assert rec["saturation"]["method"] == "exposure_dq"
+    assert rec["saturation"]["peak_max"] is None
+    assert rec["n_removed_by_saturation_cut"] == 1
+    assert _xy(table) == _expected(STAR_XY[1:])
+
+
+def test_up_the_ramp_without_exposures_records_no_saturation_cut(tmp_path):
+    img = _field(galaxy_xy=[], star_amp=3000.0)
+    ir_like = dataclasses.replace(
+        instruments.get("wfc3_ir"), expected_psf_fwhm_arcsec=2.0 * SCALE
+    )
+    table, rec = _select(img, ir_like, tmp_path, exposures=[], peak_max=10.0)
+    assert rec["saturation"]["method"] == "none"
+    assert "no exposures" in rec["saturation"]["reason"]
+    assert len(table) == len(STAR_XY)
+
+
+def test_rate_cut_still_applies_off_the_ramp_and_is_counted(tmp_path):
+    amps = [3000.0] * 2 + [400.0] * 8
+    img = _field(galaxy_xy=[], star_amp=amps)
+    table, rec = _select(img, _acs(), tmp_path, peak_max=1000.0)
+    assert rec["saturation"]["method"] == "rate_cut"
+    assert rec["n_removed_by_saturation_cut"] == 2
+    assert _xy(table) == _expected(STAR_XY[2:])
+
+
+def test_adapters_declare_star_identity_facts():
+    assert instruments.get("wfc3_ir").up_the_ramp
+    assert instruments.get("wfc3_ir").saturation_dq_bits == 256 | 2048
+    assert instruments.get("nircam_sw").up_the_ramp
+    assert not instruments.get("acs_wfc").up_the_ramp
+    assert not instruments.get("wfc3_uvis").up_the_ramp
+    for key in ("acs_wfc", "wfc3_uvis", "wfc3_ir", "nircam_sw", "nircam_lw"):
+        fwhm = instruments.get(key).expected_psf_fwhm_arcsec
+        assert fwhm is not None and 0.03 < fwhm < 0.3
+    assert instruments.get("nirc2_narrow").expected_psf_fwhm_arcsec is None

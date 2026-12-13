@@ -92,6 +92,9 @@ _COMMON = dict(
     detector=NIRC2_DETECTOR,
     default_drizzle_kwargs={},  # the native backend reads TargetSpec dials
     saturation_dn=18_000.0 * 4.0,  # shallow NIR well: ~18 kDN linearity limit
+    # No expected_psf_fwhm_arcsec: behind AO the FWHM is set by the night's
+    # correction (Strehl, LGS/NGS, seeing), not by the optics, so there is no
+    # absolute anchor; the fallback locus is the field's own ("unanchored").
 )
 
 NIRC2_NARROW = register(

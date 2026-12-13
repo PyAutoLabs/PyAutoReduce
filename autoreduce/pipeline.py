@@ -35,6 +35,7 @@ from .package import frame_facts as frame_facts_mod
 from .package import frames as frames_mod
 from .package import provenance as provenance_mod
 from .psf import epsf as epsf_mod
+from .psf import star_identity as star_identity_mod
 from .psf import stars as stars_mod
 from .target import TargetSpec
 
@@ -671,12 +672,31 @@ def _psf(ctx: _StageContext, sci, header, noise=None):
         if max_single_exptime
         else None
     )
-    stars = stars_mod.find_stars(
+    # Star identity (PyAutoReduce#97, #108): Gaia DR3 cached next to the
+    # dataset, else a stellar locus anchored on the adapter's expected PSF
+    # FWHM; up-the-ramp detectors judge saturation from the exposures' DQ.
+    stars, star_selection = star_identity_mod.select_stars(
         star_sci,
+        WCS(star_header),
         selection,
         target_xy=(float(target_xy[0]), float(target_xy[1])),
+        adapter=adapter,
+        pixel_scale=spec.final_scale,
         peak_max=peak_max,
+        min_stars=epsf_mod.MIN_STARS,
+        exposures=ctx.exposures,
+        cache_dir=_star_identity_cache_dir(ctx),
+        epoch=star_identity_mod.epoch_from_header(star_header),
     )
+    if star_selection.get("guard") == "refused":
+        raise epsf_mod.InsufficientStarsError(
+            f"{star_selection.get('n_selected', 0)} stars on the stellar locus "
+            f"anchored at {star_selection.get('expected_fwhm_arcsec')}\" FWHM "
+            f"(+{int(100 * star_identity_mod.LOCUS_TOLERANCE)}%) plus Gaia stars "
+            f"(< {epsf_mod.MIN_STARS}); star identity: {star_selection.get('reason')}. "
+            "The field's own locus is not substituted (PyAutoReduce#97): tier 1 "
+            "ePSF is not viable, select tier 2 (model PSF) explicitly"
+        )
     if spec.psf_backend == "starred":
         # Tier-1b: STARRED super-sampled ePSF from the same field stars
         # (hst_acs_pipeline.md Stage 5 Tier 1b, #35). Optional GPL/JAX extra;
@@ -702,8 +722,23 @@ def _psf(ctx: _StageContext, sci, header, noise=None):
         # Tier B: in-field ePSF. Usable, but an AO PSF from field stars at a
         # different anisoplanatic angle is still provisional by contract.
         psf_diag = {"psf_provisional": True, **psf_diag}
-    ctx.record["psf"] = {**star_pass_prov, **psf_diag}
+    ctx.record["psf"] = {**star_pass_prov, **psf_diag, "star_selection": star_selection}
     return psf, psf_full
+
+
+def _star_identity_cache_dir(ctx: _StageContext):
+    """
+    Where the Gaia query is cached: next to the dataset's exposures in the
+    exposure cache, so reruns and offline nodes that share the cache reuse it.
+    Falls back to the run's work directory when no cache is attached.
+    """
+    cache = getattr(ctx, "cache", None)
+    if cache is not None and hasattr(cache, "target_dir"):
+        try:
+            return cache.target_dir(ctx.spec.name)
+        except Exception:  # noqa: BLE001 - a cache layout problem is not fatal here
+            pass
+    return ctx.work_dir
 
 
 def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None:

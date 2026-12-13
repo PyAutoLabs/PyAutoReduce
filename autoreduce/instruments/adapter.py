@@ -69,6 +69,20 @@ class InstrumentAdapter:
     # untouched — correct for the non-AstroDrizzle backends (jwst_image3,
     # nirc2_native), which have no such keyword.
     dq_bits_rows: Optional[Tuple[Tuple[int, int, int], ...]] = None
+    # Star identity (PyAutoReduce#97, #108). The point-source size, in arcsec,
+    # that route A's fallback stellar locus is anchored on when Gaia cannot
+    # say which candidates are stars: the drizzled PSF FWHM at the
+    # recommended output scale in the reddest commonly used broad-band
+    # filter. Bluer filters have narrower stars, which the anchored upper
+    # cut keeps anyway; the cost is only a looser guard. None = no absolute
+    # anchor (the field's own locus is used and recorded as "unanchored").
+    expected_psf_fwhm_arcsec: Optional[float] = None
+    # Up-the-ramp detectors (WFC3/IR, NIRCam) fit the count rate from the
+    # unsaturated reads, so a full-well cut on the mosaic count rate rejects
+    # usable bright stars (#97). Saturation is judged from the exposures' DQ
+    # instead, with these bits (0 = no DQ saturation test).
+    up_the_ramp: bool = False
+    saturation_dq_bits: int = 0
 
     def dq_bits_for(self, n_exposures: int) -> Optional[Tuple[int, int]]:
         """

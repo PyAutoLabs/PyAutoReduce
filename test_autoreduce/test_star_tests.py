@@ -365,6 +365,10 @@ def test_validate_stage_writes_block(tmp_path, monkeypatch):
     drz = block["pixels_per_fwhm"]["drizzled_kernel"]
     assert drz["pixels_per_fwhm"] == pytest.approx(2.3548 * np.sqrt(sigma ** 2 + 1 / 12) * 0.05 / 0.05, rel=0.1)
     assert "frame_epsf" not in block["timing_s"]
+    # Star fits never inherit final_bits' acceptance of saturation (#111, finding 11).
+    assert block["star_fit_dq"]["science_final_bits"] == 336
+    assert block["star_fit_dq"]["ok_bits"] == 16 | 64
+    assert block["aliasing"]["summary"]["exposure_ok_bits"] == 16 | 64
     assert (tmp_path / star_validation.STAMPS_FILE).exists()
     assert block["stamps_file"] == star_validation.STAMPS_FILE
     import json
@@ -504,3 +508,58 @@ def test_duplicate_exposure_identity_is_rejected(tmp_path):
         list(st.iter_exposure_images([a, b]))
     with pytest.raises(ValueError, match="duplicate exposure identity"):
         star_validation.frame_models([a, b], radec_of(STARS), None, None)
+
+
+# ---------------------------------------------------------------------------
+# Star-fitting DQ policy (PyAutoReduce#111, Astra finding 11)
+
+
+@pytest.mark.parametrize("key, record, n, accepted", [
+    ("acs_wfc", {"drizzle_kwargs": {"final_bits": 336}}, 4, 16 | 64),
+    ("acs_wfc", None, 1, 65535 & ~(1 | 2 | 4 | 256 | 2048)),
+    ("wfc3_ir", {"drizzle_kwargs": {"final_bits": 65535}}, 2, 65535 & ~(1 | 2 | 4 | 256 | 2048)),
+])
+def test_star_fit_dq_policy_always_excludes_saturation(key, record, n, accepted):
+    from autoreduce import instruments
+    from autoreduce.validation import star_validation
+
+    adapter = instruments.get(key)
+    science = star_validation.exposure_ok_bits(adapter, record, n)
+    assert science & 256  # the science drizzle accepts saturated pixels here
+    policy = star_validation.star_fit_dq_policy(adapter, record, n)
+    assert policy["science_final_bits"] == science
+    assert policy["ok_bits"] & 256 == 0
+    assert policy["ok_bits"] == accepted
+
+
+def test_star_fit_dq_policy_jwst_excludes_do_not_use_and_saturated():
+    from autoreduce import instruments
+    from autoreduce.validation import star_validation
+
+    policy = star_validation.star_fit_dq_policy(instruments.get("nircam_sw"), None, 2)
+    assert policy["ok_bits"] & 1 == 0 and policy["ok_bits"] & 2 == 0
+    assert policy["ok_bits"] & 4  # JUMP_DET still rides a good pixel
+
+
+def test_saturated_core_pixel_is_masked_in_star_fits(tmp_path):
+    """A DQ-256 star core is masked on the exposure even though final_bits 336 accept 256."""
+    from autoreduce import instruments
+    from autoreduce.validation import star_validation
+
+    sigma = 1.2
+    (exp,), mosaic, offsets = make_field(sigma, STARS, offsets=((0.0, 0.0),))
+    xy = exp.world_to_pixel(*radec_of(STARS).T)
+    dq = np.zeros(exp.sci.shape, int)
+    x0, y0 = int(round(xy[0, 0])), int(round(xy[0, 1]))
+    dq[y0, x0] = 256
+    path = _write_exposure(tmp_path / "jabc01abq_flc.fits", exp, rootname="jabc01abq", dq=dq)
+    policy = star_validation.star_fit_dq_policy(instruments.get("acs_wfc"),
+                                                {"drizzle_kwargs": {"final_bits": 336}}, 4)
+    (image,) = st.iter_exposure_images([path], ok_bits=policy["ok_bits"])
+    assert image.bad[y0, x0]
+    model = st.model_psf(GaussModel(sigma))
+    res = st.native_vs_drizzled_ratio([image], mosaic, radec_of(STARS), model,
+                                      st.kernel_psf(drizzled_kernel(sigma, offsets)),
+                                      star_ids=[f"s{i}" for i in range(len(STARS))])
+    exp_keys = {k.split("/")[2] for k in res["stamps"] if k.startswith("ratio/exposure/")}
+    assert "s0" not in exp_keys and len(exp_keys) == len(STARS) - 1

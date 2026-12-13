@@ -64,7 +64,10 @@ def mosaic_image(sci, noise, header) -> st.Image:
 
 
 def exposure_ok_bits(adapter, drizzle_record: Optional[Dict], n_exposures: int) -> int:
-    """DQ bits treated as good on the exposures: the science drizzle's ``final_bits``."""
+    """
+    DQ bits the science drizzle treats as good: its ``final_bits``. Star fits
+    use :func:`star_fit_dq_policy`, which removes saturation from these.
+    """
     if getattr(adapter, "observatory", None) == "jwst":
         return 0xFFFFFFFF ^ 1  # only DO_NOT_USE is bad, as the frame ePSF treats JWST DQ
     kwargs = (drizzle_record or {}).get("drizzle_kwargs") or {}
@@ -72,6 +75,39 @@ def exposure_ok_bits(adapter, drizzle_record: Optional[Dict], n_exposures: int) 
         return int(kwargs["final_bits"])
     bits = adapter.dq_bits_for(max(n_exposures, 1)) if hasattr(adapter, "dq_bits_for") else None
     return int(bits[1]) if bits else 0
+
+
+# DQ bits a star fit never trusts on HST exposures, whatever the science
+# drizzle's final_bits accept (PyAutoReduce#111, Astra finding 11): 1 lost
+# data / Reed-Solomon error, 2 fill, 4 bad detector pixel, 256 full-well
+# saturation, 2048 A-to-D saturation (ACS/UVIS; WFC3/IR: signal in the zero
+# read). Multi-exposure ACS final_bits (336) accept 256 because the drizzle
+# fills from overlapping exposures; a star core cannot be fitted on them.
+STAR_FIT_BAD_BITS_HST = 1 | 2 | 4 | 256 | 2048
+# JWST: DO_NOT_USE.
+STAR_FIT_BAD_BITS_JWST = 1
+
+
+def star_fit_dq_policy(adapter, drizzle_record: Optional[Dict], n_exposures: int) -> Dict:
+    """
+    The DQ policy of the exposure-side star fits: the science drizzle's good
+    bits (:func:`exposure_ok_bits`) minus the bits a star core can never be
+    fitted on (saturation and other unusable flags, plus the adapter's own
+    ``saturation_dq_bits``). Recorded in the validation block.
+    """
+    science = exposure_ok_bits(adapter, drizzle_record, n_exposures)
+    observatory = getattr(adapter, "observatory", None)
+    always_bad = int(getattr(adapter, "saturation_dq_bits", 0) or 0)
+    if observatory == "hst":
+        always_bad |= STAR_FIT_BAD_BITS_HST
+    elif observatory == "jwst":
+        always_bad |= STAR_FIT_BAD_BITS_JWST
+    return {
+        "ok_bits": int(science & ~always_bad),
+        "science_final_bits": int(science),
+        "always_bad_bits": int(always_bad),
+        "rule": "star fits: science drizzle good bits minus saturation and unusable-core bits",
+    }
 
 
 def frame_models(exposures: Sequence, radec: np.ndarray, spec, adapter):
@@ -230,7 +266,9 @@ def run_star_tests(
                            "frames": frame_record, **({"skipped": exp_reason} if exp_reason else {})}
     if exp_reason and "skipped" in block["pixels_per_fwhm"]["native"]:
         block["pixels_per_fwhm"]["native"] = {"skipped": exp_reason}
-    ok_bits = exposure_ok_bits(adapter, drizzle_record, len(exposures or ()))
+    dq_policy = star_fit_dq_policy(adapter, drizzle_record, len(exposures or ()))
+    block["star_fit_dq"] = dq_policy
+    ok_bits = dq_policy["ok_bits"]
 
     def images():
         return st.iter_exposure_images(exposures, ok_bits=ok_bits)

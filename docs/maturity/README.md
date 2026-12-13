@@ -22,7 +22,9 @@ autoreduce.maturity(instrument="hst_wfc3_ir")
   unresearched.
 - **Passed means reproducible from main.** A bar counts as passed only when code on PyAutoReduce `main` reproduces
   the result through the autoreduce_workspace script. A result from a science project's own scripts is evidence for
-  "in research", not a pass.
+  "in research", not a pass. The record says how the pass was reproduced in a `reproduction:` block, and the tests
+  reject a `passed` bar without one. The tests check that the evidence is written down; a person still decides
+  whether it is good enough.
 
 ## Rows and bars
 
@@ -38,17 +40,40 @@ Each row has two bars:
 1. **Stars** (`bar1_stars`): the reduction leaves small residuals when fitting stars or other objects.
 2. **Lensing** (`bar2_lensing`): the reduction is used successfully in PyAutoLens and passes lensing metrics.
 
-Each bar has a `status`, `ruled` (true or false), `date`, `evidence` (a link or path) and a one-line `note`.
+The file starts with `schema_version: 2`. Each bar has a `status`, `ruled` (true or false), `date`, `evidence` (a
+link or path) and a one-line `note`. A `passed` bar also has a `reproduction:` block.
 
 | Status | Meaning |
 |---|---|
 | `unresearched` | Nobody has checked it yet. |
 | `in_research` | A science project is checking it now. |
-| `passed` | It meets the bar. Needs `ruled: true`. |
+| `passed` | It meets the bar. Needs `ruled: true` and a `reproduction:` block. |
 | `failed` | It does not meet the bar. May stand as a proposal. |
 
 A ruled bar needs a date and evidence. Once a row has a ruled bar that is not `unresearched`, it also needs a
 decision page in this folder. The unit tests check all of this.
+
+### The reproduction block
+
+A `passed` bar records how the result was reproduced from PyAutoReduce `main`. All three fields are needed and
+none may be empty:
+
+```yaml
+    bar1_stars:
+      status: passed
+      ruled: true
+      date: 2026-12-20
+      evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f814w.md
+      note: Drizzled stars fit to 0.7% of the peak with library code.
+      reproduction:
+        script: scripts/hst_acs/mosaic.py
+        pyautoreduce_revision: <PyAutoReduce main commit>
+        result: <link to the reproduced numbers>
+```
+
+- `script`: the autoreduce_workspace script that reproduces the result.
+- `pyautoreduce_revision`: the PyAutoReduce `main` commit it ran on.
+- `result`: where the reproduced numbers are (an issue comment, a Cortex ledger entry or a results page).
 
 ## Decision pages
 
@@ -64,6 +89,10 @@ When a person rules a bar that is not `unresearched`, add a page here named `<in
 - **Date:** 2026-12-20
 - **Ruled by:** <name>
 
+Bar 1 verdict: passed
+
+Bar 2 verdict: unresearched
+
 ## Evidence
 
 - Numbers: core residual 0.7% of peak on 12 stars.
@@ -73,6 +102,11 @@ When a person rules a bar that is not `unresearched`, add a page here named `<in
 ```
 
 One page covers both bars of a row; add a section per bar when both are ruled.
+
+Every page carries one line per bar that the tests read: `Bar 1 verdict: <status>` and `Bar 2 verdict: <status>`,
+each alone on its line, with the status written exactly as in the YAML (`unresearched`, `in_research`, `passed` or
+`failed`). Separate the two lines with a blank line so they render as two paragraphs. The tests fail when a page
+leaves one out, states it twice or disagrees with the YAML, so changing a status means changing the page too.
 
 ## Changing a row
 

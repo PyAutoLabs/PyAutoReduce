@@ -6,6 +6,10 @@
 - **Date:** 2026-12-13
 - **Ruled by:** Jammy2211 (human), in the data-reduction phase 2 session
 
+Bar 1 verdict: failed
+
+Bar 2 verdict: failed
+
 ## Evidence
 
 The reduce_hst_f160w science project found drizzled F160W images are not publication quality. The cause is the

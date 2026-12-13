@@ -927,6 +927,29 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     )
 
 
+def _retire_stale_frames(ctx: _StageContext) -> None:
+    """
+    A run without frame products into a folder that holds an earlier run's
+    ``frames/`` (PyAutoReduce#119, finding 11): those frames are not
+    products of this reduction, so ``frames/`` is moved aside to
+    ``frames.stale-<UTC time>/`` (archived, never deleted) and the record
+    says where. The report then sees no frames, as the record declares.
+    """
+    import time
+
+    frames_dir = Path(ctx.out_dir) / "frames"
+    if not frames_dir.is_dir():
+        return
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    target = frames_dir.with_name(f"frames.stale-{stamp}")
+    n = 1
+    while target.exists():
+        target = frames_dir.with_name(f"frames.stale-{stamp}-{n}")
+        n += 1
+    frames_dir.rename(target)
+    ctx.record.setdefault("package", {})["stale_frames_moved_to"] = target.name
+
+
 def _package_frames(ctx: _StageContext) -> None:
     """
     Opt-in per-exposure frame products (roadmap "Per-exposure frame
@@ -935,6 +958,7 @@ def _package_frames(ctx: _StageContext) -> None:
     exist by then) and before eviction can delete the cached frames.
     """
     if not ctx.spec.frame_products:
+        _retire_stale_frames(ctx)
         return
     if ctx.adapter.observatory == "keck":
         # The ground path packages the pipeline's own prepared frames

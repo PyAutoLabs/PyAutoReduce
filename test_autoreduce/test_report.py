@@ -498,3 +498,56 @@ def test_noise_section_shows_the_applied_k(mode, applied):
     else:
         assert "k comes from" not in text and "sums of pixels" not in text
         assert "diagnostic" in text
+
+
+def test_stale_frames_are_not_reported_against_a_new_record(tmp_path):
+    """Finding 11: a record without frames gets no frames report, and old generated frame reports go."""
+    folder = _dataset(tmp_path / "lens", _record())
+    (folder / "frames").mkdir()
+    (folder / "frames" / "manifest.json").write_text(json.dumps({"frames": [{"dir": "old_chip1"}]}))
+    (folder / "frames" / "reduction.md").write_text("previous run's frames report")
+    (folder / "frames" / "reduction.png").write_bytes(b"old")
+    written = autoreduce.report(folder)
+    assert set(written) == {"png", "md"}
+    assert not (folder / "frames" / "reduction.md").exists()
+    assert not (folder / "frames" / "reduction.png").exists()
+    assert (folder / "frames" / "manifest.json").exists()  # products are not the report's to delete
+
+
+def test_failed_sheet_leaves_no_stale_png(tmp_path, monkeypatch):
+    """Finding 11: a plotting failure never leaves the previous run's PNG beside the new Markdown."""
+    from autoreduce.report import sheet as sheet_mod
+
+    folder = _dataset(tmp_path / "lens", _record())
+    (folder / "reduction.png").write_bytes(b"previous run")
+
+    def broken(*a, **k):
+        raise RuntimeError("plot failed")
+
+    monkeypatch.setattr(sheet_mod, "build_sheet", broken)
+    with pytest.raises(RuntimeError, match="plot failed"):
+        autoreduce.report(folder)
+    assert (folder / "reduction.md").exists()
+    assert not (folder / "reduction.png").exists()
+    assert not list(folder.glob(".reduction.partial*"))
+
+
+def test_rerun_without_frames_archives_the_old_frames(tmp_path):
+    """Finding 11: the pipeline moves an earlier run's frames/ aside (never deletes it) and records where."""
+    from autoreduce import instruments
+    from autoreduce import pipeline as pipeline_mod
+
+    out = tmp_path / "lens"
+    (out / "frames" / "old_chip1").mkdir(parents=True)
+    (out / "frames" / "manifest.json").write_text("{}")
+    spec = TargetSpec(name="lens", ra=RA, dec=DEC, instrument="wfc3_ir", filter_name="F160W", frame_products=False)
+    ctx = pipeline_mod._StageContext(spec=spec, adapter=instruments.get("wfc3_ir"), cache=None,
+                                     out_dir=out, work_dir=out / "work")
+    ctx.record["package"] = {"products": []}
+    pipeline_mod._package_frames(ctx)
+    assert not (out / "frames").exists()
+    moved = out / ctx.record["package"]["stale_frames_moved_to"]
+    assert moved.name.startswith("frames.stale-") and (moved / "manifest.json").exists()
+    assert "frames" not in ctx.record
+    text = "\n".join(text_mod._package_section({"package": ctx.record["package"]}))
+    assert moved.name in text and "not products of this reduction" in text

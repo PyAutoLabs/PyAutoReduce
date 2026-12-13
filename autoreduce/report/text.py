@@ -698,6 +698,9 @@ def _package_section(record: Dict) -> List[str]:
     bad = record.get("bad_pixel_policy") or {}
     if bad:
         lines.append(f"Isolated bad pixels masked (noise set very high): {_fmt(bad.get('n_masked_pixels', 0))}.")
+    if p.get("stale_frames_moved_to"):
+        lines.append(f"An earlier run's `frames/` was moved to `{p['stale_frames_moved_to']}/`: those frames are "
+                     "not products of this reduction.")
     return lines + [""]
 
 

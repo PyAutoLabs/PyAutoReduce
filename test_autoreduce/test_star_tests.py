@@ -160,6 +160,30 @@ def test_fit_star_core_rms_of_a_known_residual():
     assert fit["core_rms_frac"] == pytest.approx(0.05 / np.sqrt(n_core), rel=0.25)
 
 
+def test_fit_star_reduced_chi2_is_over_the_fit_region():
+    """#111 Astra finding 12: dof = fit-region pixels - parameters; the core
+    statistic is per pixel and labelled as such."""
+    sigma, half = 1.0, 10
+    rng = np.random.default_rng(4)
+    shape = (2 * half + 1,) * 2
+    truth = gaussian_image(shape, half + 0.2, half - 0.1, sigma, 5e3) + 3.0
+    var = np.full(shape, 4.0) + truth / 10.0
+    data = truth + rng.normal(size=shape) * np.sqrt(var)
+
+    def render(dx, dy):
+        return gaussian_image(shape, half + dx, half + dy, sigma)
+
+    fit = st.fit_star(data, var, render, centre=(half, half), r_fit=st.R_FIT_NATIVE,
+                      r_chi2=2 * st.R_CORE_NATIVE)
+    used = fit["used"]
+    chi = (fit["resid"] ** 2 / var)
+    assert fit["chi2_nu"] == pytest.approx(chi[used].sum() / (used.sum() - 4))
+    yy, xx = np.indices(shape)
+    core = used & (np.hypot(xx - half, yy - half) <= 2 * st.R_CORE_NATIVE)
+    assert fit["core_chi2_per_pixel"] == pytest.approx(chi[core].mean())
+    assert "core_chi2_per_pixel" not in st.fit_star(data, var, render, centre=(half, half))
+
+
 def test_fit_star_rejects_holed_core():
     data = gaussian_image((21, 21), 10, 10, 1.0, 1000.0)
     bad = np.zeros(data.shape, bool)
@@ -220,6 +244,7 @@ def test_aliasing_undersampled_drizzle_core_worse_than_exposures():
     assert s["drizzle"]["core_rms_frac"] > 3 * s["exposures"]["core_rms_frac"]
     assert s["drizzle"]["core_rms_frac"] > 0.01
     assert s["exposures"]["chi2_nu"] < 2.0
+    assert s["exposures"]["core_chi2_per_pixel"] is not None
 
 
 def test_aliasing_well_sampled_drizzle_is_clean():

@@ -324,8 +324,15 @@ def fit_star(
       ``r_core`` of ``centre``, divided by ``peak`` (the F160W/Euclid
       "core residual as % of peak").
     * ``peak_resid_frac`` — max ``|data - model|`` within ``r_peak`` / ``peak``.
-    * ``chi2_nu`` — chi-squared over used pixels within ``r_chi2`` (all used
-      pixels when None) divided by (that count - number of free parameters).
+    * ``chi2_nu`` — reduced chi-squared over the fit region: chi-squared
+      over every used pixel divided by (that count - number of free
+      parameters). The parameters are fitted on all used pixels, so that is
+      where they consume degrees of freedom (PyAutoReduce#111, Astra
+      finding 12).
+    * ``core_chi2_per_pixel`` (only when ``r_chi2`` is given) — chi-squared
+      over used pixels within ``r_chi2`` divided by their count: a core
+      statistic, not a reduced chi-squared (no degrees of freedom are
+      charged to the core).
     * ``resid_frac`` — ``sqrt(sum (data - model)**2) / flux`` over all used
       pixels (T7's R); ``noise_frac`` — ``sqrt(sum var) / flux`` (T7's N).
     * ``peak_snr`` — ``peak / sqrt(variance)`` at the model maximum.
@@ -394,10 +401,14 @@ def fit_star(
     v = total_var(m)
     core = use & (rr <= r_core)
     peak_region = use & (rr <= (r_peak if r_peak is not None else r_core))
-    chi_region = use & (rr <= r_chi2) if r_chi2 is not None else use
-    chi = (r[chi_region] ** 2) / v[chi_region]
+    chi = (r[use] ** 2) / v[use]
     n_par = len(sol.x)
     flux_div = flux if flux != 0 else np.nan
+    extra = {}
+    if r_chi2 is not None:
+        core_chi = use & (rr <= r_chi2)
+        extra["core_chi2_per_pixel"] = (float(((r[core_chi] ** 2) / v[core_chi]).mean())
+                                        if core_chi.any() else float("nan"))
     return {
         "flux": float(flux),
         "dx": float(dx),
@@ -407,6 +418,7 @@ def fit_star(
         "core_rms_frac": float(np.sqrt((r[core] ** 2).mean()) / peak) if core.any() and peak > 0 else float("nan"),
         "peak_resid_frac": float(np.abs(r[peak_region]).max() / peak) if peak_region.any() and peak > 0 else float("nan"),
         "chi2_nu": float(chi.sum() / max(chi.size - n_par, 1)),
+        **extra,
         "resid_frac": float(np.sqrt((r[use] ** 2).sum()) / flux_div),
         "noise_frac": float(np.sqrt(var[use].sum()) / flux_div),
         "peak_snr": float(peak / np.sqrt(v.flat[int(np.argmax(m))])),
@@ -539,7 +551,9 @@ def aliasing_test(
        least ``exposure_margin`` pixels from the edge, and fitted with
        ``native_psf`` at its exact detector position: flux, (dx, dy) and
        background free, ``r_fit = 8``, ``r_core = 2``, ``r_peak = 3`` native
-       pixels, chi-squared within ``2 r_core``, variance = ERR**2.
+       pixels, variance = ERR**2. ``chi2_nu`` is the reduced chi-squared over
+       the ``r_fit`` region; the project's core statistic (chi-squared within
+       ``2 r_core``) is kept as ``core_chi2_per_pixel``, per pixel.
     2. **Drizzle**: each star at its mean fitted sky position from step 1
        (``refine_positions``; else the input position), stamp half-size
        ``ceil(10 native px)`` in mosaic pixels, the same radii converted to
@@ -549,7 +563,7 @@ def aliasing_test(
        fixes the position (the project's ``at_star`` PSF drizzled at the star).
     3. Summary per image type: medians over rows (exposure rows are one per
        star per exposure) of ``core_rms_frac``, ``peak_resid_frac`` and
-       ``chi2_nu``, over stars whose median exposure ``peak_snr`` exceeds
+       ``chi2_nu`` and ``core_chi2_per_pixel``, over stars whose median exposure ``peak_snr`` exceeds
        ``min_snr`` (the drizzle ``peak_snr`` when there are no exposure fits),
        and ``core_rms_ratio`` = drizzle / exposure core RMS.
 
@@ -616,7 +630,8 @@ def aliasing_test(
         return {"n_rows": len(sel), "n_stars": len({r["star"] for r in sel}),
                 "core_rms_frac": _median(r["core_rms_frac"] for r in sel),
                 "peak_resid_frac": _median(r["peak_resid_frac"] for r in sel),
-                "chi2_nu": _median(r["chi2_nu"] for r in sel)}
+                "chi2_nu": _median(r["chi2_nu"] for r in sel),
+                "core_chi2_per_pixel": _median(r.get("core_chi2_per_pixel") for r in sel)}
 
     exp_s, drz_s = summarise("exposure"), summarise("drizzle")
     ratio_core = (drz_s["core_rms_frac"] / exp_s["core_rms_frac"]
@@ -628,7 +643,8 @@ def aliasing_test(
         "min_peak_snr": min_snr,
         "n_exposure_chips": n_exposures,
         "radii_native_pix": {"fit": R_FIT_NATIVE, "core": R_CORE_NATIVE, "peak": R_PEAK_NATIVE,
-                             "chi2": 2 * R_CORE_NATIVE},
+                             "core_chi2": 2 * R_CORE_NATIVE},
+        "chi2_nu": "reduced chi-squared over the fit region (r <= fit radius; dof = pixels - parameters)",
     }
     return {"rows": rows, "summary": summary, "stamps": stamps}
 

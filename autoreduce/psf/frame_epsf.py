@@ -195,3 +195,34 @@ def build_frame_epsf(
         "cr_screen": cr_screen,
     }
     return psf, psf_full, diag
+
+
+def frame_epsf_model(hdul, extver: int, spec: TargetSpec, adapter: InstrumentAdapter):
+    """
+    The oversampled tier-1 ePSF model of one frame chip, for evaluation at a
+    star's sub-pixel position (the star tests, PyAutoReduce#108).
+
+    Same preprocessing and star selection as :func:`build_frame_epsf`.
+    Returns ``(model, diagnostics)``; ``(None, diagnostics)`` when too few
+    stars survive (no tier-2 substitute: a model PSF is not this route).
+    """
+    work, _err, found, n_patched, _primary, _xy, _shape = _prepare_frame(
+        hdul, extver, spec, adapter
+    )
+    try:
+        _psf, _psf_full, diag, model = epsf_mod.build_epsf(
+            work, found, spec.psf_shape, spec.psf_full_shape, return_model=True
+        )
+    except epsf_mod.InsufficientStarsError as err:
+        return None, {
+            "method": "none",
+            "reason": str(err),
+            "n_candidates": 0 if found is None else int(len(found)),
+            "n_patched_pixels": n_patched,
+        }
+    return model, {
+        "method": "epsf-frame-tier1",
+        "n_stars_used": diag.get("n_stars_used"),
+        "fwhm_pix": diag.get("fwhm_pix"),
+        "n_patched_pixels": n_patched,
+    }

@@ -119,6 +119,19 @@ class TargetSpec:
     # the stars either way.
     psf_star_pass: str = "auto"
 
+    # Star tests after the PSF stage (PyAutoReduce#108, bar 1): pixels per
+    # PSF FWHM, held-out-star chi-squared, the exposure-against-drizzle
+    # aliasing test and the native/drizzled residual ratio, written to
+    # reduction.json["validation"] with stamps under <output>/validation/.
+    # On by default; a failure is recorded and never fails the reduction.
+    # False skips them (the skip is recorded).
+    validate_stars: bool = True
+    # The exposure side of the star tests (per-chip frame ePSF builds, the
+    # exposure aliasing fits, native-vs-drizzled ratio): opt-in, because the
+    # frame ePSF builds cost ~90-130 s for 8 ACS chips. Off, those entries
+    # record skipped "validate_exposures=False"; the mosaic-side tests run.
+    validate_exposures: bool = False
+
     # Alignment: residual (pixels) above which TweakReg refinement triggers.
     alignment_tolerance_pix: float = 0.1
 

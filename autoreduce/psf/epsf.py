@@ -42,8 +42,15 @@ def build_epsf(
     psf_shape: Tuple[int, int],
     psf_full_shape: Tuple[int, int],
     oversampling: int = 2,
-) -> Tuple[np.ndarray, np.ndarray, Dict]:
-    """Build the ePSF and return (psf, psf_full, diagnostics)."""
+    return_model: bool = False,
+):
+    """
+    Build the ePSF and return (psf, psf_full, diagnostics).
+
+    ``return_model=True`` appends the oversampled photutils model, for
+    callers that evaluate the ePSF at a star's sub-pixel position (the star
+    tests, :mod:`autoreduce.validation.star_tests`).
+    """
     from astropy.nddata import NDData
     from astropy.table import Table
     from photutils.psf import EPSFBuilder, extract_stars
@@ -121,6 +128,8 @@ def build_epsf(
         },
         **fit_moffat_fwhm(psf),
     }
+    if return_model:
+        return psf, psf_full, diagnostics, epsf_model
     return psf, psf_full, diagnostics
 
 

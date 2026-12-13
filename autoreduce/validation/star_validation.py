@@ -1,0 +1,270 @@
+"""
+The pipeline's ``validate`` stage: run the star tests
+(:mod:`autoreduce.validation.star_tests`) on a finished reduction and build
+``reduction.json``'s ``validation`` block (PyAutoReduce#108).
+
+Which PSF each test uses:
+
+* **drizzle side** — the shipped mosaic kernel (``psf_full``) of whichever
+  route the reduction ran (route A ePSF, STARRED, frames-combined), spline
+  shifted to each star (:func:`star_tests.kernel_psf`): exactly the kernel a
+  lens fit would use.
+* **exposure side** — each exposure chip's own tier-1 ePSF model
+  (:func:`autoreduce.psf.frame_epsf.frame_epsf_model`), evaluated at the
+  star's sub-pixel position; built only for chips that hold a test star.
+  Exposure-side tests run only for HST and JWST, whose calibrated
+  exposures carry SCI/ERR/DQ; otherwise the skip reason is recorded.
+* **exposure side is opt-in** (``TargetSpec.validate_exposures``, default
+  False): the per-chip frame ePSF builds dominate the cost (~90-130 s for 8
+  ACS chips against ~10-20 s for everything mosaic-side). With it off, the
+  held-out test, the drizzle side of the aliasing test and the drizzled
+  pixels per FWHM still run; the exposure entries record
+  ``skipped: "validate_exposures=False"``.
+* **held-out** — route A (``psf_backend="epsf"`` on the mosaic) is rebuilt
+  from half the stars and scored on the other half. Other routes are scored
+  with the shipped kernel and the record says the stars were not held out.
+
+Stars: route A's star list (Gaia DR3 identity or the anchored locus, #97),
+from the PSF stage, or selected here the same way when the PSF route
+selected none.
+
+**Known weakness (2026-12-13 control, PyAutoReduce#108):** the frame ePSF
+route is currently weak — about 105% core RMS / peak on WFC3/IR exposures,
+and a 6-8% fractional residual on ACS against 1.1-1.8% for the STScI
+focus-matched library PSF (broad kernels; heavy DQ patching of star cores
+is the likely cause). Exposure-side numbers today therefore mostly measure
+that route, not the data. Tracked in data-reduction phase 6.
+
+Stamps (data, model, residual per star per image, float32) go to
+``<output>/validation/star_stamps.npz`` for the phase-5 report; keys are
+``<test>/<kind>/<star>[/<image>]/<data|model|resid>``.
+"""
+
+import time
+from pathlib import Path
+from typing import Dict, Optional, Sequence
+
+import numpy as np
+
+from . import star_tests as st
+
+STAMPS_FILE = "validation/star_stamps.npz"
+# Noise-map values at/above this are masked-by-noise pixels (noise.rms).
+_MASKED_NOISE = 1.0e6
+
+
+def mosaic_image(sci, noise, header) -> st.Image:
+    """The drizzled mosaic as a star-test image: variance = noise map squared."""
+    from astropy.wcs import WCS
+
+    noise = np.asarray(noise, dtype=float)
+    bad = ~np.isfinite(sci) | ~np.isfinite(noise) | ~(noise > 0) | (noise >= _MASKED_NOISE)
+    return st.Image(name="drizzle", sci=np.asarray(sci, dtype=float), var=noise ** 2, bad=bad,
+                    wcs=WCS(header), header=header)
+
+
+def exposure_ok_bits(adapter, drizzle_record: Optional[Dict], n_exposures: int) -> int:
+    """DQ bits treated as good on the exposures: the science drizzle's ``final_bits``."""
+    if getattr(adapter, "observatory", None) == "jwst":
+        return 0xFFFFFFFF ^ 1  # only DO_NOT_USE is bad, as the frame ePSF treats JWST DQ
+    kwargs = (drizzle_record or {}).get("drizzle_kwargs") or {}
+    if kwargs.get("final_bits") is not None:
+        return int(kwargs["final_bits"])
+    bits = adapter.dq_bits_for(max(n_exposures, 1)) if hasattr(adapter, "dq_bits_for") else None
+    return int(bits[1]) if bits else 0
+
+
+def frame_models(exposures: Sequence, radec: np.ndarray, spec, adapter):
+    """
+    ``{image name: PSF callable}`` of per-chip tier-1 ePSF models, built only
+    for chips that hold at least one test star, and the per-chip record.
+    """
+    import warnings
+
+    from astropy.io import fits
+    from astropy.wcs import WCS, FITSFixedWarning
+
+    from ..psf import frame_epsf as frame_epsf_mod
+
+    psfs, record, models = {}, [], {}
+    for path in exposures:
+        with fits.open(path) as hdul, warnings.catch_warnings():
+            warnings.simplefilter("ignore", FITSFixedWarning)
+            root = str(hdul[0].header.get("ROOTNAME", "") or "").strip().lower() or Path(path).name.split("_")[0]
+            for hdu in [h for h in hdul if h.name == "SCI"]:
+                extver = int(hdu.ver)
+                ny, nx = hdu.data.shape
+                xy = np.asarray(WCS(hdu.header, fobj=hdul).all_world2pix(radec, 0))
+                on = np.isfinite(xy).all(axis=1) & (xy[:, 0] >= 10) & (xy[:, 0] < nx - 10) \
+                    & (xy[:, 1] >= 10) & (xy[:, 1] < ny - 10)
+                name = f"{root}_{extver}"
+                if not on.any():
+                    continue
+                model, diag = frame_epsf_mod.frame_epsf_model(hdul, extver, spec, adapter)
+                record.append({"image": name, "n_test_stars_on_chip": int(on.sum()), **diag})
+                if model is not None:
+                    psfs[name] = st.model_psf(model)
+                    models[name] = model
+    return psfs, record, models
+
+
+def native_pixels_per_fwhm(models: Dict, native_scale: float, source: str = "frame_epsf") -> Dict:
+    """
+    Pixels per FWHM of native PSF models (one per exposure chip): each model
+    evaluated centred on a 25 x 25 native-pixel grid, the median over chips.
+    """
+    yy, xx = np.mgrid[0:25, 0:25].astype(float)
+    per = {}
+    for name, model in models.items():
+        img = np.asarray(model.evaluate(xx, yy, 1.0, 12.0, 12.0), dtype=float)
+        per[name] = st.pixels_per_fwhm(img, native_scale, native_scale)["pixels_per_fwhm"]
+    vals = [v for v in per.values() if np.isfinite(v)]
+    return {
+        "pixels_per_fwhm": float(np.median(vals)) if vals else None,
+        "per_image": per,
+        "source": source,
+        "native_pixel_scale": float(native_scale),
+        "method": "elliptical Moffat geometric-mean FWHM of the native PSF, median over images",
+    }
+
+
+def run_star_tests(
+    *,
+    sci,
+    header,
+    noise,
+    psf_full,
+    stars,
+    star_image,
+    exposures: Sequence,
+    spec,
+    adapter,
+    out_dir: Path,
+    drizzle_record: Optional[Dict] = None,
+    star_selection: Optional[Dict] = None,
+    validate_exposures: bool = False,
+) -> Dict:
+    """
+    Run the star tests and return the ``validation`` block (stamps written to
+    disk). Mosaic-side tests always; exposure-side tests (frame ePSF builds,
+    exposure aliasing fits, native-vs-drizzled) only with ``validate_exposures``.
+    """
+    from astropy.wcs import WCS
+
+    t0 = time.time()
+    block: Dict = {"stamps_file": None, "timing_s": {}}
+    block["pixels_per_fwhm"] = {
+        "drizzled_kernel": st.pixels_per_fwhm(psf_full, spec.final_scale, adapter.native_scale),
+        "native": {"skipped": "validate_exposures=False: no native PSF built in this run"
+                   if not validate_exposures else "no native PSF available"},
+    }
+    mosaic = mosaic_image(sci, noise, header)
+    drizzled = st.kernel_psf(psf_full)
+
+    if stars is None or len(stars) == 0:
+        reason = "no route-A star list (no stars selected)"
+        block.update(stars_used=[], heldout_chi2={"skipped": reason}, aliasing={"skipped": reason},
+                     native_vs_drizzled={"skipped": reason})
+        return block
+    xy = np.column_stack([np.asarray(stars["xcentroid"], float), np.asarray(stars["ycentroid"], float)])
+    radec = np.asarray(WCS(header).pixel_to_world_values(xy[:, 0], xy[:, 1]), dtype=float).T
+    ids = [f"s{i:03d}" for i in range(len(xy))]
+    block["stars_used"] = [{"star": sid, "x": float(x), "y": float(y), "ra": float(r), "dec": float(d)}
+                           for sid, (x, y), (r, d) in zip(ids, xy, radec)]
+    block["star_reference"] = (star_selection or {}).get("reference")
+    results = []
+
+    # (b) held-out chi-squared
+    t = time.time()
+    route_a = (getattr(spec, "psf_backend", "epsf") == "epsf" and not getattr(spec, "psf_from_frames", False)
+               and getattr(adapter, "observatory", None) != "keck")
+    try:
+        if route_a:
+            from ..psf import epsf as epsf_mod
+
+            def build(idx):
+                _p, full, _d = epsf_mod.build_epsf(star_image, stars[np.asarray(idx)], spec.psf_shape,
+                                                   spec.psf_full_shape)
+                return st.kernel_psf(full)
+        else:
+            def build(idx):
+                return drizzled
+        res = st.heldout_chi2(mosaic, xy, build, star_ids=ids)
+        res["summary"]["held_out"] = bool(route_a)
+        res["summary"]["psf"] = ("route A ePSF rebuilt from the build half" if route_a else
+                                 "the shipped kernel (this route is not rebuilt per half: stars not held out)")
+        results.append(res)
+        block["heldout_chi2"] = st.strip_stamps(res)
+    except Exception as err:  # noqa: BLE001 - one test failing must not lose the others
+        block["heldout_chi2"] = {"skipped": f"{type(err).__name__}: {err}"}
+    block["timing_s"]["heldout_chi2"] = round(time.time() - t, 2)
+
+    # Exposure side availability
+    exp_reason = None
+    if not validate_exposures:
+        exp_reason = "validate_exposures=False"
+    elif getattr(adapter, "observatory", None) not in ("hst", "jwst"):
+        exp_reason = ("exposure-level star tests need calibrated exposures with SCI/ERR/DQ "
+                      f"(HST, JWST); observatory {getattr(adapter, 'observatory', None)!r}")
+    elif not exposures:
+        exp_reason = "no calibrated exposures available"
+    native, frame_record = None, []
+    if exp_reason is None:
+        t = time.time()
+        try:
+            psfs, frame_record, models = frame_models(exposures, radec, spec, adapter)
+            if psfs:
+                native = st.per_image_psf(psfs)
+                block["pixels_per_fwhm"]["native"] = native_pixels_per_fwhm(models, adapter.native_scale)
+            else:
+                exp_reason = "no exposure chip yielded a tier-1 frame ePSF (too few stars per chip)"
+        except Exception as err:  # noqa: BLE001
+            exp_reason = f"frame ePSF build failed: {type(err).__name__}: {err}"
+        block["timing_s"]["frame_epsf"] = round(time.time() - t, 2)
+    block["native_psf"] = {"route": "frame ePSF model per chip (tier 1, oversampled)",
+                           "frames": frame_record, **({"skipped": exp_reason} if exp_reason else {})}
+    if exp_reason and "skipped" in block["pixels_per_fwhm"]["native"]:
+        block["pixels_per_fwhm"]["native"] = {"skipped": exp_reason}
+    ok_bits = exposure_ok_bits(adapter, drizzle_record, len(exposures or ()))
+
+    def images():
+        return st.iter_exposure_images(exposures, ok_bits=ok_bits)
+
+    # (a) aliasing
+    t = time.time()
+    try:
+        res = st.aliasing_test(images() if native is not None else None, mosaic, radec, native, drizzled,
+                               native_scale=adapter.native_scale, mosaic_scale=spec.final_scale,
+                               star_ids=ids)
+        if exp_reason:
+            res["summary"]["exposures"] = {"skipped": exp_reason}
+        res["summary"]["variance"] = "exposures: ERR**2; drizzle: noise map**2"
+        res["summary"]["exposure_ok_bits"] = ok_bits
+        results.append(res)
+        block["aliasing"] = st.strip_stamps(res)
+    except Exception as err:  # noqa: BLE001
+        block["aliasing"] = {"skipped": f"{type(err).__name__}: {err}"}
+    block["timing_s"]["aliasing"] = round(time.time() - t, 2)
+
+    # (c) native vs drizzled
+    t = time.time()
+    if native is None:
+        block["native_vs_drizzled"] = {"skipped": exp_reason}
+    else:
+        try:
+            res = st.native_vs_drizzled_ratio(images(), mosaic, radec, native, drizzled, star_ids=ids)
+            res["summary"]["psf"] = ("native: frame ePSF per chip; drizzled: the shipped mosaic kernel "
+                                     "(T7 drizzled the same PSF at each star; this compares routes)")
+            results.append(res)
+            block["native_vs_drizzled"] = st.strip_stamps(res)
+        except Exception as err:  # noqa: BLE001
+            block["native_vs_drizzled"] = {"skipped": f"{type(err).__name__}: {err}"}
+    block["timing_s"]["native_vs_drizzled"] = round(time.time() - t, 2)
+
+    if results:
+        path = Path(out_dir) / STAMPS_FILE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        block["n_stamps"] = st.save_stamps(path, *results)
+        block["stamps_file"] = STAMPS_FILE
+    block["timing_s"]["total"] = round(time.time() - t0, 2)
+    return block

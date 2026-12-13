@@ -238,21 +238,23 @@ def _aliasing(sigma, seed=3):
 def test_aliasing_undersampled_drizzle_core_worse_than_exposures():
     sigma = 1.3 / 2.3548  # 1.3 native pixels per FWHM, like WFC3/IR F160W
     res = _aliasing(sigma)
-    s = res["summary"]
-    assert s["exposures"]["n_stars"] == len(STARS)
-    assert s["drizzle"]["n_stars"] == len(STARS)
-    assert s["drizzle"]["core_rms_frac"] > 3 * s["exposures"]["core_rms_frac"]
-    assert s["drizzle"]["core_rms_frac"] > 0.01
-    assert s["exposures"]["chi2_nu"] < 2.0
-    assert s["exposures"]["core_chi2_per_pixel"] is not None
+    assert res["summary"]["headline"] == "common"
+    for s in (res["summary"]["common"], res["summary"]["pooled"]):
+        assert s["exposures"]["n_stars"] == len(STARS)
+        assert s["drizzle"]["n_stars"] == len(STARS)
+        assert s["drizzle"]["core_rms_frac"] > 3 * s["exposures"]["core_rms_frac"]
+        assert s["drizzle"]["core_rms_frac"] > 0.01
+        assert s["exposures"]["chi2_nu"] < 2.0
+        assert s["exposures"]["core_chi2_per_pixel"] is not None
+    assert res["summary"]["common"]["n_common"] == len(STARS)
 
 
 def test_aliasing_well_sampled_drizzle_is_clean():
     sigma = 3.0 / 2.3548  # 3 native pixels per FWHM
     res = _aliasing(sigma)
-    s = res["summary"]
-    assert s["drizzle"]["core_rms_frac"] < 1.5 * s["exposures"]["core_rms_frac"]
-    assert s["drizzle"]["core_rms_frac"] < 0.005
+    for s in (res["summary"]["common"], res["summary"]["pooled"]):
+        assert s["drizzle"]["core_rms_frac"] < 1.5 * s["exposures"]["core_rms_frac"]
+        assert s["drizzle"]["core_rms_frac"] < 0.005
 
 
 def test_aliasing_without_exposures_records_skip():
@@ -260,9 +262,62 @@ def test_aliasing_without_exposures_records_skip():
     _exp, mosaic, offsets = make_field(sigma, STARS)
     res = st.aliasing_test(None, mosaic, radec_of(STARS), None, st.kernel_psf(drizzled_kernel(sigma, offsets)),
                            native_scale=0.1, mosaic_scale=0.05)
-    assert res["summary"]["exposures"] == {"skipped": "no calibrated exposures"}
-    assert res["summary"]["drizzle"]["n_stars"] == len(STARS)
+    assert res["summary"]["pooled"]["exposures"] == {"skipped": "no calibrated exposures"}
+    assert res["summary"]["common"] == {"skipped": "no calibrated exposures"}
+    assert res["summary"]["pooled"]["drizzle"]["n_stars"] == len(STARS)
     assert any(k.startswith("aliasing/drizzle/") for k in res["stamps"])
+
+
+def test_aliasing_common_stars_show_no_spurious_improvement():
+    """
+    Astra finding 6 (PyAutoReduce#113): a badly fitted star (a close
+    companion the PSF cannot model) with four exposure fits and a masked
+    drizzle core, plus a clean star fitted on both. Pooled, the drizzle side
+    holds only the clean star and the exposure side is half bad rows: a
+    spurious improvement. On the common star the two sides agree.
+    """
+    sigma = 3.0 / 2.3548  # well sampled: the drizzle itself adds no error
+    stars = [(20.0, 20.0), (44.0, 44.0)]
+    exposures, mosaic, offsets = make_field(sigma, stars, seed=4, scale=1.0, offsets=IRREGULAR)
+    companion = [(20.0 + 1.5, 20.0 + 0.5)]
+    for (ox, oy), im in zip(offsets, exposures):
+        for (u, v) in companion:
+            im.sci += gaussian_image(im.sci.shape, u - ox, v - oy, sigma, 0.6 * 2e4)
+    (bx, by), = mosaic.world_to_pixel(*radec_of(stars[:1]).T)
+    mosaic.bad[int(round(by)) - 1: int(round(by)) + 2, int(round(bx)) - 1: int(round(bx)) + 2] = True
+    res = st.aliasing_test(exposures, mosaic, radec_of(stars), st.model_psf(GaussModel(sigma)),
+                           st.kernel_psf(drizzled_kernel(sigma, offsets, scale=1.0)), native_scale=0.1,
+                           mosaic_scale=0.1, star_ids=["bad", "clean"], exposure_margin=2)
+    exp_stars = {r["star"] for r in res["rows"] if r["kind"] == "exposure"}
+    drz_stars = {r["star"] for r in res["rows"] if r["kind"] == "drizzle"}
+    assert exp_stars == {"bad", "clean"} and drz_stars == {"clean"}
+    pooled, common = res["summary"]["pooled"], res["summary"]["common"]
+    assert pooled["exposures"]["n_rows"] == 8 and pooled["drizzle"]["n_stars"] == 1
+    assert common["n_common"] == 1 and common["n_exposure_only"] == 1
+    assert common["exposures"]["n_rows"] == 4
+    clean = [r["core_rms_frac"] for r in res["rows"] if r["kind"] == "exposure" and r["star"] == "clean"]
+    assert common["exposures"]["core_rms_frac"] == pytest.approx(np.median(clean))
+    # Common: the drizzle only averages the noise of four exposures (about 1/2).
+    ratio = common["core_rms_ratio_drizzle_over_exposures"]
+    assert 0.3 < ratio < 1.0
+    # Pooled: the bad star's exposure rows make the drizzle look far better.
+    assert pooled["core_rms_ratio_drizzle_over_exposures"] < 0.2 * ratio
+    assert common["median_per_star_core_rms_ratio"] == pytest.approx(
+        common["core_rms_ratio_drizzle_over_exposures"])
+
+
+def test_aliasing_common_aggregates_each_star_before_the_median():
+    """A star with many exposures counts once on the common exposure side."""
+    rows = ([{"star": "a", "kind": "exposure", "core_rms_frac": 0.01}] * 5
+            + [{"star": "b", "kind": "exposure", "core_rms_frac": 0.05}]
+            + [{"star": "c", "kind": "exposure", "core_rms_frac": 0.09}]
+            + [{"star": s, "kind": "drizzle", "core_rms_frac": 0.03} for s in ("a", "b", "c", "d")])
+    common = st.aliasing_common_summary(rows)
+    pooled = st.aliasing_pooled_summary(rows)
+    assert common["exposures"]["core_rms_frac"] == pytest.approx(0.05)
+    assert pooled["exposures"]["core_rms_frac"] == pytest.approx(0.01)
+    assert common["n_common"] == 3 and common["n_drizzle_only"] == 1
+    assert pooled["drizzle"]["n_stars"] == 4
 
 
 # ---------------------------------------------------------------------------
@@ -450,8 +505,9 @@ def test_validate_stage_writes_block(tmp_path, monkeypatch):
     # Default: mosaic side only; the exposure side is opt-in.
     assert ctx.spec.validate_exposures is False
     skip = {"skipped": "validate_exposures=False"}
-    assert block["aliasing"]["summary"]["exposures"] == skip
-    assert block["aliasing"]["summary"]["drizzle"]["n_stars"] > 0
+    assert block["aliasing"]["summary"]["pooled"]["exposures"] == skip
+    assert block["aliasing"]["summary"]["common"] == skip
+    assert block["aliasing"]["summary"]["pooled"]["drizzle"]["n_stars"] > 0
     assert block["native_vs_drizzled"] == skip
     assert block["pixels_per_fwhm"]["native"] == skip
     drz = block["pixels_per_fwhm"]["drizzled_kernel"]
@@ -500,7 +556,8 @@ def test_validate_stage_exposure_side_opt_in_without_exposures(tmp_path):
     pl._validate(ctx, mosaic.sci, _wcs((110, 110), NATIVE_DEG / 2).to_header(), np.sqrt(mosaic.var), kernel)
     block = ctx.record["validation"]
     reason = {"skipped": "no calibrated exposures available"}
-    assert block["aliasing"]["summary"]["exposures"] == reason
+    assert block["aliasing"]["summary"]["pooled"]["exposures"] == reason
+    assert block["aliasing"]["summary"]["common"] == reason
     assert block["native_vs_drizzled"] == reason
     assert block["pixels_per_fwhm"]["native"] == reason
 

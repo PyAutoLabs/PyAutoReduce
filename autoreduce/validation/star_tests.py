@@ -552,6 +552,67 @@ def mean_sky_position(radec, centre) -> np.ndarray:
     return np.array([np.degrees(ra_m) % 360.0, np.degrees(dec_m)])
 
 
+ALIASING_METRICS = ("core_rms_frac", "peak_resid_frac", "chi2_nu", "core_chi2_per_pixel")
+
+
+def _metric_medians(rows) -> Dict:
+    rows = list(rows)
+    return {k: _median(r.get(k) for r in rows) for k in ALIASING_METRICS}
+
+
+def _ratio(num, den) -> Optional[float]:
+    return num / den if num is not None and den else None
+
+
+def aliasing_pooled_summary(rows: Sequence[Dict], key: Callable[[Dict], object] = lambda r: r["star"]) -> Dict:
+    """
+    The historical aliasing summary (kept for project reproduction): each
+    side's medians over its own rows, exposure rows one per star per
+    exposure, whatever stars the other side kept. ``core_rms_ratio`` =
+    drizzle / exposure median core RMS. ``key`` identifies a star.
+    """
+    out = {}
+    for kind, name in (("exposure", "exposures"), ("drizzle", "drizzle")):
+        sel = [r for r in rows if r["kind"] == kind]
+        out[name] = {"n_rows": len(sel), "n_stars": len({key(r) for r in sel}), **_metric_medians(sel)}
+    out["core_rms_ratio_drizzle_over_exposures"] = _ratio(out["drizzle"]["core_rms_frac"],
+                                                          out["exposures"]["core_rms_frac"])
+    return out
+
+
+def aliasing_common_summary(rows: Sequence[Dict], key: Callable[[Dict], object] = lambda r: r["star"]) -> Dict:
+    """
+    The headline aliasing summary (PyAutoReduce#113, Astra finding 6): only
+    stars fitted on both the exposures and the drizzle, each star's exposure
+    rows first reduced to their median, then medians over those stars on
+    each side, so both sides describe the same stars with equal weight.
+    ``core_rms_ratio`` = drizzle / exposure median core RMS; also the median
+    of the per-star ratios. ``key`` identifies a star.
+    """
+    exp: Dict[object, List[Dict]] = {}
+    drz: Dict[object, Dict] = {}
+    for r in rows:
+        if r["kind"] == "exposure":
+            exp.setdefault(key(r), []).append(r)
+        elif r["kind"] == "drizzle":
+            drz[key(r)] = r
+    common = [k for k in exp if k in drz]
+    per_star_exp = [_metric_medians(exp[k]) for k in common]
+    per_star_drz = [drz[k] for k in common]
+    e, d = _metric_medians(per_star_exp), _metric_medians(per_star_drz)
+    return {
+        "n_common": len(common),
+        "n_exposure_only": len([k for k in exp if k not in drz]),
+        "n_drizzle_only": len([k for k in drz if k not in exp]),
+        "exposures": {"n_stars": len(common), "n_rows": sum(len(exp[k]) for k in common), **e},
+        "drizzle": {"n_stars": len(common), **d},
+        "core_rms_ratio_drizzle_over_exposures": _ratio(d["core_rms_frac"], e["core_rms_frac"]),
+        "median_per_star_core_rms_ratio": _median(
+            _ratio(dr.get("core_rms_frac"), ex["core_rms_frac"]) for ex, dr in zip(per_star_exp, per_star_drz)),
+        "aggregation": "stars on both sides; per-star median over exposures, then median over stars",
+    }
+
+
 def aliasing_test(
     exposures: Optional[Iterable[Image]],
     mosaic: Image,
@@ -586,11 +647,20 @@ def aliasing_test(
        variance plus ``mosaic_var_model(model)`` when given (the project used
        ``1/wht`` plus the star's Poisson term). ``drizzled_free_shift=False``
        fixes the position (the project's ``at_star`` PSF drizzled at the star).
-    3. Summary per image type: medians over rows (exposure rows are one per
-       star per exposure) of ``core_rms_frac``, ``peak_resid_frac`` and
-       ``chi2_nu`` and ``core_chi2_per_pixel``, over stars whose median exposure ``peak_snr`` exceeds
-       ``min_snr`` (the drizzle ``peak_snr`` when there are no exposure fits),
-       and ``core_rms_ratio`` = drizzle / exposure core RMS.
+    3. Summary over stars whose median exposure ``peak_snr`` exceeds
+       ``min_snr`` (the drizzle ``peak_snr`` when there are no exposure
+       fits), medians of ``core_rms_frac``, ``peak_resid_frac``, ``chi2_nu``
+       and ``core_chi2_per_pixel`` on each side, and ``core_rms_ratio`` =
+       drizzle / exposure core RMS, two ways:
+
+       * ``common`` (the headline, PyAutoReduce#113, Astra finding 6): only
+         stars fitted on both sides, each star's exposures reduced to their
+         median first (:func:`aliasing_common_summary`);
+       * ``pooled`` (historical, for project reproduction): each side's
+         medians over its own rows, one exposure row per star per exposure
+         (:func:`aliasing_pooled_summary`). A star whose drizzle fit failed
+         still counts on the exposure side, and stars with more exposures
+         weigh more, so the two sides can describe different stars.
 
     Returns ``{"rows": [...], "summary": {...}, "stamps": {key: {data, model, resid}}}``.
     """
@@ -651,21 +721,18 @@ def aliasing_test(
         r["snr_exp"] = star_snr.get(r["star"])
         r["bright"] = r["star"] in bright
 
-    def summarise(kind):
-        sel = [r for r in rows if r["kind"] == kind and r["bright"]]
-        return {"n_rows": len(sel), "n_stars": len({r["star"] for r in sel}),
-                "core_rms_frac": _median(r["core_rms_frac"] for r in sel),
-                "peak_resid_frac": _median(r["peak_resid_frac"] for r in sel),
-                "chi2_nu": _median(r["chi2_nu"] for r in sel),
-                "core_chi2_per_pixel": _median(r.get("core_chi2_per_pixel") for r in sel)}
-
-    exp_s, drz_s = summarise("exposure"), summarise("drizzle")
-    ratio_core = (drz_s["core_rms_frac"] / exp_s["core_rms_frac"]
-                  if exp_s["core_rms_frac"] and drz_s["core_rms_frac"] is not None else None)
+    bright_rows = [r for r in rows if r["bright"]]
+    pooled = aliasing_pooled_summary(bright_rows)
+    if exposure_skip is not None:
+        pooled["exposures"] = {"skipped": exposure_skip}
+        pooled["core_rms_ratio_drizzle_over_exposures"] = None
+        common = {"skipped": exposure_skip}
+    else:
+        common = aliasing_common_summary(bright_rows)
     summary = {
-        "exposures": exp_s if exposure_skip is None else {"skipped": exposure_skip},
-        "drizzle": drz_s,
-        "core_rms_ratio_drizzle_over_exposures": ratio_core,
+        "headline": "common",
+        "common": common,
+        "pooled": pooled,
         "min_peak_snr": min_snr,
         "n_exposure_chips": n_exposures,
         "radii_native_pix": {"fit": R_FIT_NATIVE, "core": R_CORE_NATIVE, "peak": R_PEAK_NATIVE,

@@ -35,6 +35,15 @@ focus-matched library PSF (broad kernels; heavy DQ patching of star cores
 is the likely cause). Exposure-side numbers today therefore mostly measure
 that route, not the data. Tracked in data-reduction phase 6.
 
+Headline and historical numbers (PyAutoReduce#113): ``aliasing.summary``
+carries ``common`` (the headline: stars fitted on both sides, each star's
+exposures aggregated first) and ``pooled`` (each side's own rows, as the
+science projects reported); ``native_vs_drizzled.summary`` carries
+``ratio_matched`` (the headline: one angular aperture on both grids,
+normalised by pixel area) and ``ratio_t7_equal_scale`` (the projects' fixed
+7 x 7 stamp ratio, only when the output and native scales agree, else None
+with ``ratio_t7_equal_scale_reason``). Each summary names its ``headline``.
+
 Stamps (data, model, residual per star per image, float32) go to
 ``<output>/validation/star_stamps.npz`` for the phase-5 report; keys are
 ``<test>/<kind>/<star>[/<image>]/<data|model|resid>``.
@@ -280,7 +289,8 @@ def run_star_tests(
                                native_scale=adapter.native_scale, mosaic_scale=spec.final_scale,
                                star_ids=ids)
         if exp_reason:
-            res["summary"]["exposures"] = {"skipped": exp_reason}
+            res["summary"]["pooled"]["exposures"] = {"skipped": exp_reason}
+            res["summary"]["common"] = {"skipped": exp_reason}
         res["summary"]["variance"] = "exposures: ERR**2; drizzle: noise map**2"
         res["summary"]["exposure_ok_bits"] = ok_bits
         results.append(res)
@@ -295,7 +305,8 @@ def run_star_tests(
         block["native_vs_drizzled"] = {"skipped": exp_reason}
     else:
         try:
-            res = st.native_vs_drizzled_ratio(images(), mosaic, radec, native, drizzled, star_ids=ids)
+            res = st.native_vs_drizzled_ratio(images(), mosaic, radec, native, drizzled, star_ids=ids,
+                                              native_scale=adapter.native_scale, mosaic_scale=spec.final_scale)
             res["summary"]["psf"] = ("native: frame ePSF per chip; drizzled: the shipped mosaic kernel "
                                      "(T7 drizzled the same PSF at each star; this compares routes)")
             results.append(res)

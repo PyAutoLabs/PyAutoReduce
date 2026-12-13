@@ -344,6 +344,8 @@ def star_headline(validation: Optional[Dict]) -> Dict:
         items.append(("Drizzled / native residual, matched aperture (headline)", _fmt(ratio.get("ratio_matched"))))
     elif ratio_block.get("skipped"):
         items.append(("Drizzled / native residual test", f"skipped: {ratio_block['skipped']}"))
+    elif ratio.get("ratio_matched_skipped"):
+        items.append(("Drizzled / native residual, matched aperture", f"skipped: {ratio['ratio_matched_skipped']}"))
     ppf = (v.get("pixels_per_fwhm") or {})
     drz_ppf = (ppf.get("drizzled_kernel") or {}).get("pixels_per_fwhm")
     if drz_ppf is not None:

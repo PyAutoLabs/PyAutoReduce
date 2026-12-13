@@ -748,3 +748,40 @@ def test_aliasing_keeps_a_star_at_ra_zero(monkeypatch):
     assert min(fitted_ra) < 1.0 and max(fitted_ra) > 359.0  # the fits straddle RA 0
     drz = {r["star"] for r in res["rows"] if r["kind"] == "drizzle"}
     assert drz == {"s0", "s1", "s2"}
+
+
+def test_matched_aperture_refuses_underdetermined_fits():
+    """
+    Finding 14: an aperture of 0.75 output pixels (0.15" at 0.20"/px) holds
+    one pixel; a four-parameter fit there is refused with a reason, never
+    aggregated into ratio_matched.
+    """
+    exposures, mosaic, radec, sigma = _same_residual_on_two_grids()
+    res = st.native_vs_drizzled_ratio(exposures, mosaic, radec, st.model_psf(GaussModel(sigma)),
+                                      st.model_psf(GaussModel(2 * sigma)), native_scale=0.1,
+                                      mosaic_scale=0.05, aperture_arcsec=0.0375)
+    s = res["summary"]
+    assert s["n_stars_matched"] == 0 and s["ratio_matched"] is None
+    assert "too few for a flux, x, y, sky fit" in s["ratio_matched_skipped"]
+    assert all("ratio_matched" not in r for r in res["rows"])
+    from autoreduce.report.text import star_headline
+
+    items = dict(star_headline({"native_vs_drizzled": {"summary": s}})["items"])
+    assert items["Drizzled / native residual, matched aperture"].startswith("skipped: native:")
+
+
+def test_matched_fit_rejects_a_failed_optimisation(monkeypatch):
+    exposures, mosaic, radec, sigma = _same_residual_on_two_grids()
+    real = st.fit_star
+
+    def not_converged(*a, **k):
+        out = real(*a, **k)
+        if out is not None:
+            out["converged"] = False
+        return out
+
+    monkeypatch.setattr(st, "fit_star", not_converged)
+    res = st.native_vs_drizzled_ratio(exposures, mosaic, radec, st.model_psf(GaussModel(sigma)),
+                                      st.model_psf(GaussModel(2 * sigma)), native_scale=0.1, mosaic_scale=0.05)
+    assert res["summary"]["n_stars_matched"] == 0
+    assert "did not converge" in res["summary"]["ratio_matched_skipped"]

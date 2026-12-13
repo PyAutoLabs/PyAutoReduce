@@ -425,6 +425,8 @@ def fit_star(
         "noise_frac": float(np.sqrt(var[use].sum()) / flux_div),
         "peak_snr": float(peak / np.sqrt(v.flat[int(np.argmax(m))])),
         "n_pixels": int(use.sum()),
+        "n_params": int(n_par),
+        "converged": bool(sol.success),
         "data": data,
         "model": m,
         "resid": r,
@@ -831,6 +833,11 @@ T7_EQUAL_SCALE_RTOL = 0.02
 MATCHED_APERTURE_NATIVE = 3.0
 # Fraction of the aperture's pixels a native matched fit needs good.
 MATCHED_MIN_GOOD_FRAC = 0.8
+# Fewest good pixels a matched-aperture fit (flux, x, y, sky) accepts on any
+# grid, whatever fraction of the aperture is good: a 3 x 3 patch, so at
+# least 5 residual degrees of freedom (PyAutoReduce#119, finding 14).
+MATCHED_MIN_PIXELS = 9
+MATCHED_N_PARAMS = 4
 
 
 def image_pixel_scale(image: Image) -> Optional[float]:
@@ -940,6 +947,7 @@ def native_vs_drizzled_ratio(
     stamps: Dict[str, Dict] = {}
     kw = dict(r_fit=None, shift_bound=shift_bound, min_pixels=min_good, require_core=False)
     nat_scales: List[float] = []
+    matched_skips: Dict[str, Dict[str, int]] = {"native": {}, "drizzle": {}}
     ref_scale = native_scale
     for image in exposures:
         scale_i = native_scale if native_scale else image_pixel_scale(image)
@@ -968,8 +976,10 @@ def native_vs_drizzled_ratio(
             entry = {"image": image.name, **_scalars(fit), "R_matched": None, "N_matched": None}
             stamps[f"ratio/exposure/{sid}/{image.name}"] = _arrays(fit)
             if scale_i and ap_arcsec:
-                mfit = _matched_fit(image, x, y, native_psf, ap_arcsec / scale_i, shift_bound,
-                                    min_good_frac=MATCHED_MIN_GOOD_FRAC, margin=2)
+                mfit, why = _matched_fit(image, x, y, native_psf, ap_arcsec / scale_i, shift_bound,
+                                         min_good_frac=MATCHED_MIN_GOOD_FRAC, margin=2)
+                if why:
+                    matched_skips["native"][why] = matched_skips["native"].get(why, 0) + 1
                 if mfit is not None:
                     entry["R_matched"], entry["N_matched"] = _matched_fracs(mfit, scale_i, ref_scale)
                     stamps[f"ratio_matched/exposure/{sid}/{image.name}"] = _arrays(mfit)
@@ -1004,8 +1014,10 @@ def native_vs_drizzled_ratio(
         nat_m = [n for n in nat if n["R_matched"] is not None]
         mfit = None
         if nat_m and mos_scale and ap_arcsec and nat_scale:
-            mfit = _matched_fit(mosaic, x, y, drizzled_psf, ap_arcsec / mos_scale,
-                                shift_bound * nat_scale / mos_scale, min_good_frac=1.0, margin=0)
+            mfit, why = _matched_fit(mosaic, x, y, drizzled_psf, ap_arcsec / mos_scale,
+                                     shift_bound * nat_scale / mos_scale, min_good_frac=1.0, margin=0)
+            if why:
+                matched_skips["drizzle"][why] = matched_skips["drizzle"].get(why, 0) + 1
         if mfit is not None:
             stamps[f"ratio_matched/drizzle/{sid}"] = _arrays(mfit)
             rm_nat = float(np.mean([n["R_matched"] for n in nat_m]))
@@ -1034,6 +1046,8 @@ def native_vs_drizzled_ratio(
         "ratio_matched": _median(r.get("ratio_matched") for r in mt),
         "ratio_matched_model_dominated": _median(r.get("ratio_matched") for r in md_m),
         "n_stars_matched": len(mt),
+        "matched_skip_reasons": {k: v for k, v in matched_skips.items() if v},
+        **({"ratio_matched_skipped": _top_reason(matched_skips)} if not mt else {}),
         "n_model_dominated_matched": len(md_m),
         "median_R_native_matched": _median(r["R_native_matched"] for r in mt),
         "median_R_drizzled_matched": _median(r["R_drizzled_matched"] for r in mt),
@@ -1061,30 +1075,46 @@ def native_vs_drizzled_ratio(
     return {"rows": rows, "summary": summary, "stamps": stamps}
 
 
+def _top_reason(skips: Dict[str, Dict[str, int]]) -> str:
+    """The most frequent matched-fit skip reason, with its grid, or a generic one."""
+    best = max(((n, f"{grid}: {why}") for grid, d in skips.items() for why, n in d.items()), default=None)
+    return best[1] if best else "no star passed the native selection"
+
+
 def _matched_fit(image: Image, x: float, y: float, psf: PSF, radius_pix: float, shift_bound: float,
-                 *, min_good_frac: float, margin: int) -> Optional[Dict]:
+                 *, min_good_frac: float, margin: int) -> Tuple[Optional[Dict], Optional[str]]:
     """
     Fit one star over a circular aperture of ``radius_pix`` about its
-    predicted position (the matched-aperture measurement). Needs at least
-    ``min_good_frac`` of the aperture's pixels good (1.0: all of them).
+    predicted position (the matched-aperture measurement): ``(fit, None)``,
+    or ``(None, reason)``. Needs at least ``min_good_frac`` of the aperture's
+    pixels good (1.0: all of them) and, independently of that fraction, at
+    least ``MATCHED_MIN_PIXELS`` good pixels (so positive residual degrees
+    of freedom for the four parameters); an optimisation that did not
+    converge is rejected (finding 14).
     """
     st = image.stamp(x, y, int(np.ceil(radius_pix - 1e-9)), margin=margin)
     if st is None:
-        return None
+        return None, "stamp off the image"
     ap = _aperture(st, radius_pix)
     n_ap = int(ap.sum())
     n_good = int((ap & ~st.bad).sum())
-    if n_ap == 0 or n_good < max(int(np.ceil(min_good_frac * n_ap - 1e-9)), 1):
-        return None
+    if n_good < max(MATCHED_MIN_PIXELS, MATCHED_N_PARAMS + 1):
+        return None, (f"{n_good} good pixels in the aperture (radius {radius_pix:.3g} px) < "
+                      f"{MATCHED_MIN_PIXELS}: too few for a flux, x, y, sky fit")
+    if n_good < int(np.ceil(min_good_frac * n_ap - 1e-9)):
+        return None, f"{n_good} of {n_ap} aperture pixels good (< {min_good_frac:.0%})"
     render = lambda dx, dy, st=st: psf(st, x, y, dx, dy)  # noqa: E731
     if not np.all(np.isfinite(render(0.0, 0.0))):
-        return None
+        return None, "PSF not finite at the star"
     fit = fit_star(st.data, st.var, render, centre=st.centre, bad=st.bad, r_fit=radius_pix,
-                   shift_bound=shift_bound, min_pixels=min(n_good, MIN_FIT_PIXELS), require_core=False)
+                   shift_bound=shift_bound, min_pixels=max(MATCHED_MIN_PIXELS, MATCHED_N_PARAMS + 1),
+                   require_core=False)
     if fit is None:
-        return None
+        return None, "fit failed"
+    if not fit.get("converged", True) or fit["n_pixels"] - fit.get("n_params", MATCHED_N_PARAMS) <= 0:
+        return None, "the fit did not converge"
     fit["_var"] = st.var
-    return fit
+    return fit, None
 
 
 def strip_stamps(result: Dict) -> Dict:

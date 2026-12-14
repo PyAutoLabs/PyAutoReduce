@@ -406,6 +406,13 @@ def _prepare_keck_frames(
         header["DISTX"] = distortion["distortion_paths"][0]
         header["DISTY"] = distortion["distortion_paths"][1]
         header["BUNIT"] = "ELECTRONS"
+        # Rotator state for the mosaic's sky position angle (nirc2_combine);
+        # written only when the raw header had it.
+        for key, fact_key in (
+            ("ROTPOSN", "rotposn"), ("INSTANGL", "instangl"), ("ROTMODE", "rotmode")
+        ):
+            if fact.get(fact_key) is not None:
+                header[key] = fact[fact_key]
         out_path = prepared_dir / f"{fact['path'].stem}_prep.fits"
         fits.PrimaryHDU(frame.astype(np.float32), header=header).writeto(
             out_path, overwrite=True
@@ -865,6 +872,15 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
         region_name=f"{spec.name} cutout",
     )
     rms_mod.assert_finite_within(noise_cut, f"{spec.name} cutout")
+    # A rotator-label backend (NIRC2) whose combine could not derive the sky
+    # PA delivers no celestial WCS, so no loader can trust a placeholder
+    # orientation (PyAutoReduce#123; the reason is in sky_frame).
+    strip_wcs = not frame_facts_mod.rotator_label_ok(
+        ctx.adapter.combine_backend, ctx.record.get("drizzle")
+    )
+    if strip_wcs:
+        data_header = frame_facts_mod.strip_celestial_wcs(data_header)
+        noise_header = frame_facts_mod.strip_celestial_wcs(noise_header)
     cutout_mod.write_fits(data_cut, data_header, out_dir / "data.fits")
     cutout_mod.write_fits(noise_cut, noise_header, out_dir / "noise_map.fits")
     ctx.record["bad_pixel_policy"] = mask_diag
@@ -880,6 +896,8 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     # weight.fits: the drizzle weight (coverage) map on the data.fits grid
     # and WCS, so coverage stays inspectable after work/ is deleted.
     weight_header = wht_cut_header.copy()
+    if strip_wcs:
+        weight_header = frame_facts_mod.strip_celestial_wcs(weight_header)
     # The weight is not in the data's units (inverse variance for IVM).
     weight_header.remove("BUNIT", ignore_missing=True)
     # The backend's recorded weight type (finding 17); records from before it
@@ -944,6 +962,7 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
         combine_backend=ctx.adapter.combine_backend,
         units=str(header.get("BUNIT", "unknown")),
         weight_header=weight_header,
+        combine_provenance=ctx.record.get("drizzle"),
     )
 
 

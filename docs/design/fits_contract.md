@@ -64,7 +64,7 @@ gives a companion with no WCS the data's row order, which is right for these.
 |---|---|---|---|
 | `acs_wfc`, `wfc3_uvis`, `wfc3_ir` | AstroDrizzle | `final_rot=0` (passing it switches on `final_wcs`): a north-up, east-left TAN grid at `final_scale`. Checked on the cached `j0252+0039_f390w` (WFC3/UVIS) reduction: PC1_1 = -1.1e-5, PC2_2 = +1.1e-5, off-diagonals 3e-22 and 6e-22 | yes |
 | `nircam_sw`, `nircam_lw` | calwebb_image3 | `resample` with `rotation=0.0`: north-up TAN; the i2d SCI header is copied onto the sci/wht/err files | yes |
-| `nirc2_narrow` | nirc2_native | A TAN header with CD = diag(-s, +s) at CRVAL = target, CRPIX = grid centre, over pixels left in the detector orientation | **no**, see below |
+| `nirc2_narrow` | nirc2_native | A TAN header at CRVAL = target, CRPIX = grid centre, over pixels left in the detector orientation. The CD matrix is rotated by the sky PA from the rotator keywords, so the label matches the pixels. With no derivable PA the delivered products carry no celestial WCS | **no**, see below |
 | `nirc2_wide` | nirc2_native | refuses to combine (no distortion solution) | n/a |
 | `legacy_surveys` | service cutout | the Legacy Surveys `fits-cutout` WCS passed through: CD cards, north-up, east-left (checked 2026-12-12) | yes, in practice |
 | `panstarrs` | service cutout | the PS1 skycell WCS passed through: positive `CDELTi` with old-style `PC001001 = -1`, north-up at the projection-cell reference pixel (checked 2026-12-12) | yes, in practice |
@@ -73,17 +73,31 @@ gives a companion with no WCS the data's row order, which is right for these.
 
 ### Known deviations (not changed in this phase)
 
-1. **Keck/NIRC2 mosaics are mislabelled.** `drizzle/nirc2_combine.py` writes a
-   north-up, east-left WCS label, but the pixels keep the detector orientation:
-   the rotator angle (ROTPOSN/INSTANGL) is not applied, and CRVAL = target is
-   put at the grid centre by assumption rather than by locating the target
-   (`keck_ao.md`, open items). The header passes the `orientation="wcs"` checks,
-   so the import would accept it and treat it as north-up even though it is
-   not. `reduction.json` records `pixels_follow_wcs: false`, `conforms: false`
-   and a caveat. The real fix is to resample north-up using the rotator angle,
-   which changes output pixels; it needs the astrometric-parity numbers first.
-   Until then, do not load NIRC2 products with `orientation="wcs"`. The
-   conformance test marks both NIRC2 cases `xfail(strict=True)`.
+1. **Keck/NIRC2 mosaics are not north-up.** `drizzle/nirc2_combine.py` leaves
+   the pixels in the detector orientation: the rotator angle is not applied
+   to the pixels. Since PyAutoReduce#123 the WCS label is honest about this.
+   Its CD matrix is `s * [[-cos PA, sin PA], [sin PA, cos PA]]`, where PA is
+   the sky position angle of the detector +y axis, east of north:
+   `PA = ROTPOSN - INSTANGL + offset`, with the narrow-camera offset 0.252 deg
+   before 2015-04-13 (Yelda et al. 2010) and 0.262 deg after it (Service et al.
+   2016). This is the published convention. It is not yet verified against
+   astrometry in this repo. CRVAL = target is still put at the grid centre by
+   assumption rather than by locating the target (`keck_ao.md`, open items).
+
+   Real NIRC2 products always carry a small rotation (at least the camera
+   offset), so the `orientation="wcs"` import refuses them as rotated. Load
+   them with `orientation="native"`, as before. If any frame lacks ROTPOSN or
+   INSTANGL, records a ROTMODE other than position angle, or the frames' PAs
+   differ by more than 0.01 deg, the delivered `data.fits`, `noise_map.fits`
+   and `weight.fits` carry no celestial WCS at all, so the import refuses them
+   too. `reduction.json` `sky_frame` records `wcs_from_rotator`, the PA and its
+   source (`pa_source`), or the reason there is no WCS (`no_wcs_reason`), and a
+   caveat. `pixels_follow_wcs` is true when the label came from the rotator;
+   `conforms` stays false unless the label is genuinely north-up. The real fix
+   is to resample north-up using the rotator angle, which changes output
+   pixels; it needs the astrometric-parity numbers first. The conformance test
+   keeps both NIRC2 known-answer cases `xfail(strict=True)`: the rotated case
+   is not north-up, and the unrotated case fails on the CRVAL assumption.
 2. **SDSS survey cutouts are not north-up.** The fetcher cuts the SDSS frame
    and keeps its scan-aligned, rotated WCS. The `orientation="wcs"` import
    correctly refuses it. Survey cutouts are colour context, not modelling

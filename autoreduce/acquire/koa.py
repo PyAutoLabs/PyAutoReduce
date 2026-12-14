@@ -228,11 +228,33 @@ def sync_distortion_solution(
     }
 
 
+def _optional_float(header, key: str):
+    """A header float, or None when the key is absent or not a number."""
+    try:
+        value = header[key]
+    except KeyError:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_str(header, key: str):
+    """A header string, stripped, or None when the key is absent or blank."""
+    value = header.get(key)
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value or None
+
+
 def frame_facts_from_headers(paths: Sequence[Path]) -> List[Dict]:
     """
     The per-frame facts later stages need, read from the FITS headers (the
     ground truth, available on cached re-runs when no query table exists):
-    path, mjd, itime (per coadd, s), coadds. Sorted by MJD — temporal order
+    path, mjd, itime (per coadd, s), coadds, and the optional rotator
+    keywords (rotposn, instangl, rotmode; None when absent). Sorted by MJD — temporal order
     is what the running sky is defined over. Loud on missing keywords: a
     frame without ITIME/COADDS/MJD-OBS cannot be calibrated.
     """
@@ -253,6 +275,12 @@ def frame_facts_from_headers(paths: Sequence[Path]) -> List[Dict]:
                     # averaging); default to plain CDS when absent.
                     "sampmode": int(header.get("SAMPMODE", 2)),
                     "multisam": int(header.get("MULTISAM", 1)),
+                    # Rotator state, for the mosaic's sky position angle
+                    # (nirc2_combine). Optional: missing keys stay None and
+                    # the combine then writes no sky orientation claim.
+                    "rotposn": _optional_float(header, "ROTPOSN"),
+                    "instangl": _optional_float(header, "INSTANGL"),
+                    "rotmode": _optional_str(header, "ROTMODE"),
                 }
             )
         except KeyError as err:

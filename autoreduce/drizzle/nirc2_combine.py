@@ -30,6 +30,86 @@ from ..target import TargetSpec
 # on top of the loaded distortion solution's own maximum shift.
 _GRID_MARGIN = 4
 
+# Frames of one mosaic must agree on the sky PA to this (degrees); the
+# combine does not rotate frames, so one PA has to describe them all.
+PA_AGREEMENT_TOL_DEG = 0.01
+
+# The KOA ROTMODE value for a rotator that holds the sky position angle
+# fixed. Any other mode (e.g. "vertical angle", pupil tracking) lets the sky
+# turn on the detector, so no single PA describes the mosaic.
+ROTMODE_POSITION_ANGLE = "position angle"
+
+
+def sky_position_angle(headers) -> Dict:
+    """
+    The sky position angle of the detector +y axis, degrees east of north,
+    from the prepared frames' rotator keywords:
+    ``PA = ROTPOSN - INSTANGL + narrow-camera offset`` (instruments/nirc2.py;
+    the published convention, not verified against astrometry here).
+
+    Returns ``{"wcs_from_rotator", "sky_pa_deg", "pa_source", "reason"}``.
+    ``wcs_from_rotator`` is False, with ``sky_pa_deg`` None and a ``reason``,
+    when any frame lacks ROTPOSN/INSTANGL/MJD-OBS, a ROTMODE other than
+    position-angle mode is recorded, or the frames' PAs disagree by more
+    than ``PA_AGREEMENT_TOL_DEG``.
+    """
+    from ..instruments.nirc2 import narrow_camera_rotation_for_mjd
+
+    def fallback(reason):
+        return {
+            "wcs_from_rotator": False,
+            "sky_pa_deg": None,
+            "pa_source": None,
+            "reason": reason,
+        }
+
+    pas, sources = [], set()
+    for i, header in enumerate(headers):
+        missing = [k for k in ("ROTPOSN", "INSTANGL", "MJD-OBS") if k not in header]
+        if missing:
+            return fallback(f"frame {i} lacks {', '.join(missing)}")
+        mode = header.get("ROTMODE")
+        if mode is not None:
+            mode = " ".join(str(mode).lower().split())
+            if mode and mode != ROTMODE_POSITION_ANGLE:
+                return fallback(
+                    f"frame {i} ROTMODE is {header['ROTMODE']!r}, not "
+                    f"{ROTMODE_POSITION_ANGLE!r}: the sky turns on the detector"
+                )
+        offset, citation = narrow_camera_rotation_for_mjd(float(header["MJD-OBS"]))
+        pas.append(float(header["ROTPOSN"]) - float(header["INSTANGL"]) + offset)
+        sources.add(f"ROTPOSN-INSTANGL+{offset:.3f} ({citation})")
+    if not pas:
+        return fallback("no frames")
+    ref = pas[0]
+    diffs = [((pa - ref + 180.0) % 360.0) - 180.0 for pa in pas]
+    spread = max(diffs) - min(diffs)
+    if spread > PA_AGREEMENT_TOL_DEG:
+        return fallback(
+            f"frame PAs disagree by {spread:.4f} deg "
+            f"(tolerance {PA_AGREEMENT_TOL_DEG} deg)"
+        )
+    pa = (ref + float(np.mean(diffs))) % 360.0
+    return {
+        "wcs_from_rotator": True,
+        "sky_pa_deg": float(pa),
+        "pa_source": "; ".join(sorted(sources)),
+        "reason": None,
+    }
+
+
+def celestial_cd(scale_deg: float, pa_deg: float) -> np.ndarray:
+    """
+    The CD matrix ``[[dRA/dx, dRA/dy], [dDec/dx, dDec/dy]]`` of a grid whose
+    +y axis points ``pa_deg`` east of north with east-left parity (the
+    detector's own; pixels are not flipped):
+    ``s * [[-cos PA, sin PA], [sin PA, cos PA]]``. PA = 0 is north up, east
+    left, ``diag(-s, s)``.
+    """
+    theta = np.deg2rad(pa_deg)
+    c, sn = np.cos(theta), np.sin(theta)
+    return scale_deg * np.array([[-c, sn], [sn, c]])
+
 
 def load_distortion(dist_x_path: Path, dist_y_path: Path, shape) -> np.ndarray:
     """
@@ -195,15 +275,19 @@ def combine(
     sci = driz.out_img.astype(np.float64)
     wht = driz.out_wht.astype(np.float64)
 
-    # Output WCS: TAN at the target, detector-frame orientation scaled to the
-    # final grid (absolute orientation is validated, not assumed — the
-    # astrometric-parity check quantifies it; design doc, open items).
+    # Output WCS: TAN with CRVAL = target at the grid centre (by assumption,
+    # not by locating the target). The pixels keep the detector orientation,
+    # so the label carries the rotator's sky PA: an honest, rotated WCS.
+    # When the PA cannot be derived the internal mosaic keeps the old
+    # north-up placeholder (cutout and frame products need a WCS) and
+    # packaging writes no celestial WCS on the delivered products.
+    sky_pa = sky_position_angle(headers)
     wcs = WCS(naxis=2)
     wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
     wcs.wcs.crval = [spec.ra, spec.dec]
     wcs.wcs.crpix = [out_nx / 2.0 + 0.5, out_ny / 2.0 + 0.5]
     scale_deg = spec.final_scale / 3600.0
-    wcs.wcs.cd = [[-scale_deg, 0.0], [0.0, scale_deg]]
+    wcs.wcs.cd = celestial_cd(scale_deg, sky_pa["sky_pa_deg"] or 0.0)
 
     header_out = wcs.to_header()
     header_out["EXPTIME"] = total_exptime
@@ -253,6 +337,16 @@ def combine(
             "scale_ratio": float(scale_ratio),
             "sci_path": str(sci_path),
             "wht_path": str(wht_path),
+            # The mosaic WCS label (PyAutoReduce#123): built from the rotator
+            # angle, or not, and why.
+            "wcs_from_rotator": bool(sky_pa["wcs_from_rotator"]),
+            "sky_pa_deg": sky_pa["sky_pa_deg"],
+            "pa_source": sky_pa["pa_source"],
+            **(
+                {"wcs_fallback_reason": sky_pa["reason"]}
+                if not sky_pa["wcs_from_rotator"]
+                else {}
+            ),
         },
     )
     return sci_path, wht_path, provenance

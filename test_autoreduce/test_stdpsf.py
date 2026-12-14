@@ -120,6 +120,16 @@ def _identity_drizzle(input, output, **kwargs):
     fits.PrimaryHDU((num / den).astype(np.float32), header=header).writeto(f"{output}_drz_sci.fits")
 
 
+def _sky_record(skies):
+    """A science ``drizzle`` record whose ``sky.chips`` holds ``{(file, extver): sky}`` (PyAutoReduce#129)."""
+    return {"sky": {"chips": [{"file": f, "extver": e, "sky": v, "header_mdrizsky": None}
+                              for (f, e), v in skies.items()]}}
+
+
+def _zero_sky(paths, n_chips=1):
+    return _sky_record({(Path(p).name, e): 0.0 for p in paths for e in range(1, n_chips + 1)})
+
+
 @pytest.fixture
 def ir_setup(tmp_path, monkeypatch):
     monkeypatch.setenv("AUTOREDUCE_OFFLINE", "1")
@@ -137,7 +147,7 @@ def ir_setup(tmp_path, monkeypatch):
 def _build(spec, exposure, tmp_path):
     return stdpsf.build_stdpsf(
         [exposure], spec, instruments.get("wfc3_ir"), _wcs_header(), tmp_path / "work",
-        cache_root=tmp_path / "cache", drizzle_fn=_identity_drizzle)
+        cache_root=tmp_path / "cache", drizzle_record=_zero_sky([exposure]), drizzle_fn=_identity_drizzle)
 
 
 class TestDrizzledGrid:
@@ -198,15 +208,18 @@ class TestDrizzledGrid:
         electron-valued exposure with different PSFs and skies give the kernel
         the science mosaic's IVM-weighted mean of their PSFs, not a mix that
         over-weights the short exposure (a common injected count) or uses a
-        re-measured blank-frame sky. With skymethod globalmin+match the science
-        IVM sky is the global minimum on every exposure (drizzlepac, measured).
+        re-measured blank-frame sky. The IVM sky is the per-exposure sky the
+        science IVM used (``drizzle.sky.chips``, PyAutoReduce#129: under
+        globalmin+match the global minimum plus each exposure's offset), never
+        the header MDRIZSKY of the inputs.
         """
         from astropy.wcs import WCS
 
         t = {"a_flt.fits": 100.0, "b_flt.fits": 1000.0}
         sky = {"a_flt.fits": 60.0, "b_flt.fits": 600.0}  # electrons: sky grows with exposure time
+        header_sky = {"a_flt.fits": 3.0, "b_flt.fits": 0.0}  # e.g. MAST's match offsets: must be ignored
         sigma = {"a_flt.fits": 1.0, "b_flt.fits": 1.8}
-        paths = [_write_exposure(tmp_path / n, exptime=t[n], bunit="ELECTRONS", mdrizsky=sky[n],
+        paths = [_write_exposure(tmp_path / n, exptime=t[n], bunit="ELECTRONS", mdrizsky=header_sky[n],
                                  rootname=n[:1]) for n in t]
         lib = {"xgrid": np.array([0, 507, 1014]), "ygrid": np.array([0, 507, 1014])}
         models = {n: stdpsf.chip_model(np.repeat(_gaussian_epsf(sigma[n])[None], 9, axis=0), lib, 1, 1)
@@ -217,13 +230,13 @@ class TestDrizzledGrid:
         radec = tuple(float(v) for v in WCS(_wcs_header()).pixel_to_world_values(cx, cy))
         mosaic, records, kwargs, _offset = stdpsf.drizzle_library_psf(
             paths, spec, instruments.get("wfc3_ir"), _wcs_header(), lambda name, ext: models[name], radec,
-            tmp_path / "work", drizzle_fn=_identity_drizzle)
+            tmp_path / "work", drizzle_fn=_identity_drizzle,
+            ivm_sky=_sky_record({(n, 1): v for n, v in sky.items()})["sky"]["chips"])
         kernel = stdpsf._cut(mosaic, cx, cy, (41, 41))
 
         r = np.arange(41) - 20
         yy, xx = np.meshgrid(r, r, indexing="ij")
-        ivm_sky = min(sky.values())
-        w = {n: t[n] ** 2 / (ivm_sky + READ_NOISE ** 2) for n in t}
+        w = {n: t[n] ** 2 / (sky[n] + READ_NOISE ** 2) for n in t}
         expected = sum(w[n] * np.exp(-(xx ** 2 + yy ** 2) / (2 * sigma[n] ** 2)) / (2 * np.pi * sigma[n] ** 2)
                        for n in t) / sum(w.values())
         expected /= expected.sum()
@@ -231,21 +244,43 @@ class TestDrizzledGrid:
         assert kwargs["skysub"] is False
         injected = {rec["file"]: rec["injected"] for rec in records}
         assert injected["b_flt.fits"] == pytest.approx(10 * injected["a_flt.fits"])
-        assert {rec["file"]: rec["mdrizsky"] for rec in records} == sky
-        assert {rec["ivm_sky"] for rec in records} == {ivm_sky}
+        assert {rec["file"]: rec["mdrizsky"] for rec in records} == header_sky
+        assert {rec["file"]: rec["ivm_sky"] for rec in records} == sky
         # ERR is kept: the ERR weight type would match the science weights too.
         from astropy.io import fits
         assert (fits.getdata(tmp_path / "work" / "frames" / "a_flt.fits", ("ERR", 1)) == 7.0).all()
 
-    @pytest.mark.parametrize("skymethod, expected", [("globalmin+match", {60.0}), ("localmin", {60.0, 600.0})])
-    def test_ivm_sky_follows_the_sky_method(self, tmp_path, skymethod, expected):
+    def test_ivm_sky_is_the_recorded_sky_not_the_header(self, tmp_path):
+        """PyAutoReduce#129: each copy gets its chip's recorded science IVM sky; header MDRIZSKY is ignored."""
         from astropy.io import fits
 
         paths = [_write_exposure(tmp_path / f"{n}_flt.fits", mdrizsky=v, rootname=n)
-                 for n, v in (("a", 60.0), ("b", 600.0))]
-        skies = stdpsf._set_ivm_sky(paths, skymethod)
-        assert set(skies.values()) == expected
-        assert {fits.getheader(p, ("SCI", 1))["MDRIZSKY"] for p in paths} == expected
+                 for n, v in (("a", 0.0946), ("b", None))]
+        record = _sky_record({("a_flt.fits", 1): 0.5447, ("b_flt.fits", 1): 0.4501})
+        skies = stdpsf._set_ivm_sky(paths, stdpsf.ivm_sky_chips(record))
+        assert skies == {("a_flt.fits", 1): 0.5447, ("b_flt.fits", 1): 0.4501}
+        assert [fits.getheader(p, ("SCI", 1))["MDRIZSKY"] for p in paths] == [0.5447, 0.4501]
+
+    def test_ivm_sky_missing_for_a_chip_is_an_error(self, tmp_path):
+        paths = [_write_exposure(tmp_path / f"{n}_flt.fits", mdrizsky=0.3, rootname=n) for n in "ab"]
+        record = _sky_record({("a_flt.fits", 1): 0.5})
+        with pytest.raises(stdpsf.MissingIVMSkyError, match=r"b_flt.fits\[SCI,1\]"):
+            stdpsf._set_ivm_sky(paths, stdpsf.ivm_sky_chips(record))
+
+    @pytest.mark.parametrize("record", [None, {}, {"sky": {"skymethod_used": "globalmin+match"}},
+                                        {"sky": {"chips": []}}])
+    def test_ivm_sky_record_missing_is_an_error(self, record):
+        with pytest.raises(stdpsf.MissingIVMSkyError, match="drizzle.sky.chips"):
+            stdpsf.ivm_sky_chips(record)
+
+    def test_build_without_a_sky_record_stops_before_drizzling(self, ir_setup):
+        spec, exposure, tmp_path = ir_setup
+        calls = []
+        with pytest.raises(stdpsf.MissingIVMSkyError):
+            stdpsf.build_stdpsf([exposure], spec, instruments.get("wfc3_ir"), _wcs_header(), tmp_path / "work",
+                                cache_root=tmp_path / "cache", drizzle_record={"drizzle_kwargs": {}},
+                                drizzle_fn=lambda *a, **k: calls.append(1))
+        assert calls == []
 
     def test_relative_work_dir(self, ir_setup, monkeypatch):
         """Finding 6: a relative work_dir still finds its copies after the chdir into the drizzle dir."""
@@ -259,7 +294,8 @@ class TestDrizzledGrid:
 
         psf, *_ = stdpsf.build_stdpsf(
             [exposure.relative_to(tmp_path)], spec, instruments.get("wfc3_ir"), _wcs_header(),
-            "output/synth/work/stdpsf", cache_root=tmp_path / "cache", drizzle_fn=drizzle)
+            "output/synth/work/stdpsf", cache_root=tmp_path / "cache", drizzle_record=_zero_sky([exposure]),
+            drizzle_fn=drizzle)
         assert psf.sum() == pytest.approx(1.0)
         assert all(Path(p).is_absolute() and Path(p).exists() for p in seen)
 
@@ -286,7 +322,8 @@ class TestDrizzledGrid:
         other["CRPIX1"] = 500.0
         with pytest.raises(RuntimeError, match="different output grid"):
             stdpsf.build_stdpsf([exposure], spec, instruments.get("wfc3_ir"), other, tmp_path / "work",
-                                cache_root=tmp_path / "cache", drizzle_fn=_identity_drizzle)
+                                cache_root=tmp_path / "cache", drizzle_record=_zero_sky([exposure]),
+                                drizzle_fn=_identity_drizzle)
 
 
 class TestFocusBlend:
@@ -729,7 +766,8 @@ class TestAcsFocusPath:
         return stdpsf.build_stdpsf(
             exposures, spec, instruments.get("acs_wfc"), header, tmp_path / "work",
             cache_root=tmp_path / "cache", stars=table, star_header=header,
-            drizzle_record={"drizzle_kwargs": {"final_bits": 336}}, drizzle_fn=_identity_drizzle)
+            drizzle_record={"drizzle_kwargs": {"final_bits": 336}, **_zero_sky(exposures, n_chips=2)},
+            drizzle_fn=_identity_drizzle)
 
     def test_saturated_core_is_not_a_focus_star(self, tmp_path, monkeypatch):
         from astropy.wcs import WCS

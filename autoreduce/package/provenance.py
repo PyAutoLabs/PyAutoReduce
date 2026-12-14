@@ -133,12 +133,11 @@ def exposure_facts(paths: Sequence[Path], spec=None, adapter=None) -> List[Dict]
     guessed.
 
     Sky, per chip: ``mdrizsky`` is the ``MDRIZSKY`` keyword as the file
-    holds it. That is not the sky. MAST's pipeline wrote it, and for WFC3/IR
-    its MDRIZTAB uses ``skymethod="match"``, which records only each
-    exposure's offset from the faintest one (0.00-0.10 e-/s on slacs1430+4105
-    F160W against a blank sky of 0.44-0.54 e-/s); the library's own drizzle
-    does not rewrite the keyword in its inputs (see
-    :mod:`autoreduce.sky.exposure`). Given ``spec`` and an HST ``adapter``,
+    holds it. Read after the library's science drizzle, that is the sky the
+    drizzle subtracted from the chip (the global minimum plus the
+    exposure's match offset; PyAutoReduce#129). Before any library drizzle it
+    is MAST's value, which for WFC3/IR holds only each exposure's offset from
+    the faintest one (see :mod:`autoreduce.sky.exposure`). Given ``spec`` and an HST ``adapter``,
     each chip also records the sky measured on it (``sky_measured``,
     ``sky_scatter``, ``n_sky_pixels``, ``sky_method``, units ``bunit``).
     """

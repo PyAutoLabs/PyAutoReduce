@@ -668,32 +668,51 @@ def _check_same_grid(psf_header, sci_header, radec=None, tol_px: float = SAME_GR
     return offset
 
 
-def _set_ivm_sky(copies, skymethod: str) -> Dict[Tuple[str, int], Optional[float]]:
+class MissingIVMSkyError(RuntimeError):
+    """The science drizzle's per-chip IVM sky (``drizzle.sky.chips``) is not available."""
+
+
+def ivm_sky_chips(drizzle_record: Optional[Dict]) -> List[Dict]:
     """
-    Write into each copy's SCI headers the MDRIZSKY the science IVM used
-    (see :func:`drizzle_library_psf`): the minimum over all chips for a
-    ``globalmin`` sky method, each chip's own value otherwise. A chip without
-    MDRIZSKY keeps none (drizzlepac then uses 0, as the science run would
-    have). Returns ``{(file, extver): sky}``.
+    The per-chip sky the science IVM used, ``drizzle_record["sky"]["chips"]``
+    (written by :func:`autoreduce.drizzle.combine.combine`, PyAutoReduce#129).
+    :class:`MissingIVMSkyError` if absent: the library PSF's weight map would
+    otherwise be a guess.
+    """
+    chips = ((drizzle_record or {}).get("sky") or {}).get("chips")
+    if not chips:
+        raise MissingIVMSkyError(
+            "the science drizzle record has no per-chip IVM sky (drizzle.sky.chips); the "
+            "library-PSF drizzle cannot weight its exposures as the science mosaic does. "
+            "Re-run the science combine with this PyAutoReduce version (PyAutoReduce#129)")
+    return list(chips)
+
+
+def _set_ivm_sky(copies, chips: Sequence[Dict]) -> Dict[Tuple[str, int], float]:
+    """
+    Write into each copy's SCI headers, as MDRIZSKY, the sky the science IVM
+    used on that chip (``chips``: the ``drizzle.sky.chips`` record, see
+    :func:`drizzle_library_psf`). The copies' own MDRIZSKY is ignored. A chip
+    with no recorded sky is a :class:`MissingIVMSkyError`. Returns
+    ``{(file, extver): sky}``.
     """
     from astropy.io import fits
 
+    recorded = {(str(c["file"]), int(c["extver"])): float(c["sky"]) for c in chips}
     skies = {}
     for path in copies:
-        with fits.open(path) as hdul:
+        with fits.open(path, mode="update") as hdul:
             for h in hdul:
-                if h.name == "SCI":
-                    v = h.header.get("MDRIZSKY")
-                    skies[(Path(path).name, int(h.ver))] = None if v is None else float(v)
-    known = [v for v in skies.values() if v is not None and np.isfinite(v)]
-    if "globalmin" in skymethod.lower() and known:
-        common = float(min(known))
-        skies = {k: common for k in skies}
-        for path in copies:
-            with fits.open(path, mode="update") as hdul:
-                for h in hdul:
-                    if h.name == "SCI":
-                        h.header["MDRIZSKY"] = (common, "science IVM sky (global minimum)")
+                if h.name != "SCI":
+                    continue
+                key = (Path(path).name, int(h.ver))
+                if key not in recorded:
+                    raise MissingIVMSkyError(
+                        f"{key[0]}[SCI,{key[1]}]: no science IVM sky recorded for this chip "
+                        f"(drizzle.sky.chips has {sorted(recorded)}); the library PSF must be "
+                        "drizzled from the science run's exposures")
+                h.header["MDRIZSKY"] = (recorded[key], "science IVM sky (drizzle.sky.chips)")
+                skies[key] = recorded[key]
     return skies
 
 
@@ -709,11 +728,13 @@ def _electron_valued(sci_header) -> bool:
 
 
 def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callable, radec, work_dir,
-                        drizzle_fn: Callable = None):
+                        drizzle_fn: Callable = None, ivm_sky: Optional[Sequence[Dict]] = None):
     """
     Render a point at ``radec`` on blank copies of ``exposures`` with
     ``models_for(file name, extver)`` and drizzle them with the science
-    keywords, CR and sky steps off. Returns ``(mosaic, frame records, kwargs,
+    keywords, CR and sky steps off. ``ivm_sky`` is the science drizzle's
+    per-chip IVM sky record (``drizzle.sky.chips``); without it this is a
+    :class:`MissingIVMSkyError`. Returns ``(mosaic, frame records, kwargs,
     largest grid offset in pixels)``.
 
     **Exposure weighting (PyAutoReduce#119, second Astra review, finding 1).**
@@ -736,19 +757,27 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
       data); masks it with the DQ bits; and scales it by
       ``wt_scl = EXPTIME**2 / scale**4``.
 
-      Which sky? Measured on slacs0946+1006 F814W (PyAutoReduce#119 witness,
-      drizzlepac 3.x, probing ``buildIVMmask``): with ``skymethod=
-      "globalmin+match"`` the science IVM uses the *global minimum* sky
-      (the same value on every chip and exposure), not the per-exposure
-      matched MDRIZSKY that ends up in the headers; with the sky step off
-      drizzlepac uses each chip's header MDRIZSKY. A blank frame's sky step
-      would measure ~0 and over-weight bright-sky exposures, so the sky step
-      is off (``skysub=False``, nothing is subtracted from the blank SCI) and
-      every copy's MDRIZSKY is set to the sky the science IVM used: the
-      minimum MDRIZSKY over the exposures for a ``globalmin`` sky method
-      (the matched minimum-sky image carries the global value), the chip's
-      own MDRIZSKY otherwise. With that, the library-PSF drizzle's weight map
-      equals the science weight map except at CR-masked pixels. The copies
+      Which sky? Re-measured with sky matching working (PyAutoReduce#129,
+      after #128; drizzlepac 3.11, probing ``buildIVMmask`` during the
+      science ``combine``): the IVM uses each chip's own ``subtractedSky``,
+      which after the sky step is that chip's final MDRIZSKY. With
+      ``skymethod="globalmin+match"`` that is the global minimum *plus the
+      exposure's match offset*, so it differs per exposure (slacs1430+4105
+      F160W: 0.5447, 0.4629, 0.4609, 0.4501 e-/s; slacs0946+1006 F814W:
+      86.41, 87.92, 97.78, 86.53 e-), not one global value. (The #119 probe
+      saw the global minimum on every chip because matching had silently
+      fallen back to ``globalmin``, #127.) The sky in an input's header is not
+      a safe source: it is MAST's value until a sky step rewrites it (MAST's
+      WFC3/IR ``match`` values are offsets only, 0 on one exposure), and
+      depends on what last drizzled the file. So the science
+      :func:`autoreduce.drizzle.combine.combine` records the sky each chip's
+      IVM used (``drizzle.sky.chips``); here the sky step is off
+      (``skysub=False``: a blank frame's sky step would measure ~0 and
+      over-weight bright-sky exposures, and nothing is subtracted from the
+      blank SCI), and each copy's MDRIZSKY is set to its chip's recorded
+      value, which drizzlepac then reads as ``subtractedSky``. With that, the
+      library-PSF drizzle's weight map equals the science weight map except
+      at CR-masked pixels. The copies
       keep their other headers (flat, dark, read noise, EXPTIME) and ERR, so
       an ``ERR`` weight type would match too. The CR bit is cleared and
       treated as good (the star pass's rule).
@@ -805,9 +834,13 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     # The IVM sky term is the sky the science IVM used; a blank frame's sky is
     # never re-measured (see the docstring).
     kwargs["skysub"] = False
-    ivm_sky = _set_ivm_sky(copies, str(kwargs.get("skymethod", "localmin")))
+    if not ivm_sky:
+        raise MissingIVMSkyError(
+            "no science IVM sky record (drizzle.sky.chips) was passed; the library PSF "
+            "cannot be weighted like the science mosaic (PyAutoReduce#129)")
+    used_sky = _set_ivm_sky(copies, ivm_sky)
     for rec in records:
-        rec["ivm_sky"] = ivm_sky.get((rec["file"], rec["extver"]))
+        rec["ivm_sky"] = used_sky.get((rec["file"], rec["extver"]))
     output_name = f"{spec.name}_stdpsf".lower()
     if drizzle_fn is None:
         from drizzlepac import astrodrizzle
@@ -873,7 +906,10 @@ def build_stdpsf(
     (:func:`autoreduce.validation.star_validation.star_fit_dq_policy`: the
     science good bits minus saturation and unusable-core bits), never the
     science drizzle's own bits, which accept saturated pixels (PyAutoReduce#119,
-    finding 2). Both are recorded.
+    finding 2). Both are recorded. Its ``sky.chips`` (the sky each chip's
+    science IVM used) is required: the library-PSF drizzle weights the
+    exposures with it (PyAutoReduce#129); without it this is a
+    :class:`MissingIVMSkyError`.
     """
     from astropy.wcs import WCS
 
@@ -977,7 +1013,8 @@ def build_stdpsf(
     cx, cy = int(round(px)), int(round(py))
     ra_c, dec_c = (float(v) for v in sci_wcs.pixel_to_world_values(cx, cy))
     mosaic, frames, kwargs, grid_offset = drizzle_library_psf(
-        exposures, spec, adapter, header, models_for, (ra_c, dec_c), Path(work_dir), drizzle_fn=drizzle_fn)
+        exposures, spec, adapter, header, models_for, (ra_c, dec_c), Path(work_dir), drizzle_fn=drizzle_fn,
+        ivm_sky=ivm_sky_chips(drizzle_record))
     psf = _cut(mosaic, cx, cy, spec.psf_shape)
     psf_full = _cut(mosaic, cx, cy, spec.psf_full_shape)
     yy, xx = np.indices(psf_full.shape)

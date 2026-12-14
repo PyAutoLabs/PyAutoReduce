@@ -14,12 +14,18 @@ spherical_geometry below 1.4 for that reason.
 Python logging and from the text the run appends to its ``runfile``;
 `check_sky_method` turns that into the provenance record or raises
 `SkyMatchFallbackError`.
+
+`capture_ivm_sky` and `chip_sky_record` record, per input chip, the sky
+drizzlepac put into the science run's IVM weight map (``drizzle.sky.chips``,
+PyAutoReduce#129). The library-PSF drizzle
+(:func:`autoreduce.psf.stdpsf.drizzle_library_psf`) reuses it so its weight
+map equals the science one.
 """
 
 import logging
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 # The warning drizzlepac.sky logs when it abandons matching (drizzlepac 3.x).
 SKY_FALLBACK_MARKER = "Reverting sky computation"
@@ -139,3 +145,93 @@ def check_sky_method(
             f"cause: {cause}. See PyAutoReduce#127."
         )
     return record
+
+
+# Where a ``drizzle.sky.chips`` value came from.
+CHIP_SKY_FROM_IVM = "drizzlepac buildIVMmask: the sky in the science IVM weight map"
+CHIP_SKY_FROM_HEADER = "input SCI header MDRIZSKY after the science run (no IVM weight map was built)"
+
+
+@contextmanager
+def capture_ivm_sky():
+    """
+    Record the sky drizzlepac uses in each IVM weight map it builds in this
+    process during the block.
+
+    With ``final_wht_type="IVM"`` and no user IVM files, drizzlepac's
+    ``imageObject.buildIVMmask`` (3.x) builds ``flat**2 / (dark + sky * flat
+    + readnoise**2)`` with ``sky`` the chip's ``subtractedSky``. Yields a
+    dict ``{(file name, extver): subtractedSky}`` filled as the weight maps
+    are built; the method is restored on exit. The final drizzle runs in
+    this process; a weight map built in a forked worker is not seen. If
+    drizzlepac no longer has the method, nothing is captured (the caller
+    falls back to the headers, said so in the record).
+    """
+    captured: Dict[Tuple[str, int], float] = {}
+    try:
+        from drizzlepac import imageObject as image_object
+    except ImportError:
+        yield captured
+        return
+    cls = image_object.baseImageObject
+    original = getattr(cls, "buildIVMmask", None)
+    if original is None:
+        yield captured
+        return
+
+    def build_ivm_mask(self, chip, dqarr, scale):
+        out = original(self, chip, dqarr, scale)
+        try:
+            sci_chip = self._image[self.scienceExt, chip]
+            captured[(Path(self._filename).name, int(chip))] = float(sci_chip.subtractedSky)
+        except Exception:  # never let the record break a reduction
+            pass
+        return out
+
+    cls.buildIVMmask = build_ivm_mask
+    try:
+        yield captured
+    finally:
+        cls.buildIVMmask = original
+
+
+def header_sky(exposures: Sequence) -> Dict[Tuple[str, int], Optional[float]]:
+    """``{(file name, extver): MDRIZSKY}`` of each input's SCI headers (None if absent)."""
+    from astropy.io import fits
+
+    skies: Dict[Tuple[str, int], Optional[float]] = {}
+    for path in exposures:
+        with fits.open(path) as hdul:
+            for h in hdul:
+                if h.name == "SCI":
+                    v = h.header.get("MDRIZSKY")
+                    skies[(Path(path).name, int(h.ver))] = None if v is None else float(v)
+    return skies
+
+
+def chip_sky_record(
+    captured: Dict[Tuple[str, int], float],
+    header: Dict[Tuple[str, int], Optional[float]],
+) -> Dict:
+    """
+    The ``drizzle.sky`` fields ``chips`` and ``chips_source``. Pure.
+
+    ``chips`` lists ``{"file", "extver", "sky", "header_mdrizsky"}`` per
+    input chip. ``sky`` is the value the science IVM used (``captured``);
+    when no IVM weight map was built (another weight type, or a drizzlepac
+    without ``buildIVMmask``) it is the chip's header MDRIZSKY after the run,
+    which is what drizzlepac reads into ``subtractedSky`` (0 when absent).
+    """
+    keys = sorted(set(header) | set(captured))
+    from_ivm = bool(captured)
+    chips = []
+    for name, ext in keys:
+        h = header.get((name, ext))
+        if from_ivm:
+            if (name, ext) not in captured:
+                continue  # a chip the final drizzle did not use
+            sky = captured[(name, ext)]
+        else:
+            sky = 0.0 if h is None else h
+        chips.append({"file": name, "extver": int(ext), "sky": float(sky), "header_mdrizsky": h})
+    return {"chips": chips, "chips_source": CHIP_SKY_FROM_IVM if from_ivm else CHIP_SKY_FROM_HEADER}

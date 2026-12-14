@@ -210,7 +210,8 @@ def combine(
     inputs = [os.path.abspath(p) for p in exposures]
     with chdir_scratch(output_dir) as output_dir:
         runfile = output_dir / kwargs.get("runfile", sky_check.DEFAULT_RUNFILE)
-        with sky_check.watch_drizzlepac_log(runfile) as log_lines:
+        with sky_check.watch_drizzlepac_log(runfile) as log_lines, \
+                sky_check.capture_ivm_sky() as ivm_sky:
             astrodrizzle.AstroDrizzle(
                 input=inputs,
                 output=output_name,
@@ -219,6 +220,10 @@ def combine(
     # No silent globalmin when matching was asked for (PyAutoReduce#127).
     sky_record = sky_check.check_sky_method(
         kwargs, log_lines, sky_check.skypac_polygon_api_present()
+    )
+    # The sky in the science IVM per chip; the library PSF reuses it (#129).
+    sky_record.update(
+        sky_check.chip_sky_record(ivm_sky, sky_check.header_sky(inputs))
     )
     output_root = str(output_dir / output_name)
 

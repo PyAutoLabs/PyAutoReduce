@@ -19,6 +19,16 @@ frame's ``data.fits`` + ``noise_map.fits`` load directly as an imaging
 dataset and drop out of any chi^2. The raw ``dq.fits`` and ``cr_mask.fits``
 keep the full bit information for consumers wanting a different policy.
 
+Sky: HST frames subtract the sky measured on each full chip
+(:func:`autoreduce.sky.exposure.hst_chip_sky`), not the chip's ``MDRIZSKY``.
+The files' ``MDRIZSKY`` is what MAST's pipeline wrote, and for WFC3/IR it
+used ``skymethod="match"``, which records only the offsets between exposures
+(0.00-0.10 e-/s on slacs1430+4105 F160W against a blank sky of 0.44-0.54
+e-/s); the library's own drizzle does not rewrite it (details in
+:mod:`autoreduce.sky.exposure`). The manifest keeps it as ``mdrizsky``
+beside the measured sky. JWST frames subtract image3
+skymatch's ``BKGLEVEL``.
+
 The cutout header carries the frame's SIP WCS (``relax=True``); the NPOL /
 D2IM lookup-table distortion is not FITS-serializable (~0.1 px), so the
 manifest also records ``target_pixel`` — the target projected through the
@@ -153,17 +163,41 @@ def _exposure_time(primary) -> float:
 
 
 def _sky_level(primary, hdr) -> Tuple[float, Optional[str]]:
-    """(sky level, keyword) — HST MDRIZSKY / JWST skymatch BKGLEVEL.
+    """(sky level, keyword) — the JWST image3 skymatch ``BKGLEVEL``.
 
-    Both pipelines record the matched sky rather than subtracting it from
-    the calibrated frames; absence means sky matching did not run (a
-    legitimate configuration), recorded as 0.0 with no keyword.
+    JWST only: skymatch records the matched sky rather than subtracting it
+    from the ``_cal`` frames; absence means sky matching did not run (a
+    legitimate configuration), recorded as 0.0 with no keyword. HST frames
+    measure their sky (:func:`frame_sky`): ``MDRIZSKY`` is not the sky.
     """
     for source in (hdr, primary):
-        for key in ("MDRIZSKY", "BKGLEVEL"):
-            if key in source:
-                return float(source[key]), key
+        if "BKGLEVEL" in source:
+            return float(source["BKGLEVEL"]), "BKGLEVEL"
     return 0.0, None
+
+
+def frame_sky(hdul, extver: int, adapter: InstrumentAdapter, target_xy) -> Dict:
+    """
+    The sky to subtract from one calibrated chip, with its record.
+
+    HST: measured on the full chip (:func:`autoreduce.sky.exposure.hst_chip_sky`),
+    in the chip's own data units, with the chip's ``MDRIZSKY`` kept beside it
+    as ``mdrizsky``. JWST: image3 skymatch's ``BKGLEVEL`` (:func:`_sky_level`).
+    Returns ``{"level", "keyword", "method", ...}``; ``level`` is what is
+    subtracted.
+    """
+    if adapter.observatory == "jwst":
+        level, keyword = _sky_level(hdul[0].header, hdul["SCI", extver].header)
+        return {
+            "level": level,
+            "keyword": keyword,
+            "method": "skymatch BKGLEVEL" if keyword else "none (no BKGLEVEL)",
+        }
+    from ..sky.exposure import hst_chip_sky
+
+    record = hst_chip_sky(hdul, extver, target_xy, adapter.native_scale)
+    record["keyword"] = None
+    return record
 
 
 def _sip_only_header(hdr):
@@ -244,10 +278,11 @@ def _package_one_chip(
     # deepCR sees the frame as trained on: native units, sky pedestal in.
     cr_mask = cr_masker(sci_cut_native)
 
-    # Both pipelines record the matched sky rather than subtracting it from
-    # the calibrated frames (AstroDrizzle: MDRIZSKY; image3 skymatch:
-    # BKGLEVEL) — subtract it so frames share the mosaic's zero level.
-    sky, sky_keyword = _sky_level(primary, hdr)
+    # The calibrated frames keep their sky; subtract it so frames share the
+    # mosaic's zero level. HST: measured on the full chip (MDRIZSKY is not
+    # the sky, see the module docstring); JWST: image3 skymatch BKGLEVEL.
+    sky_record = frame_sky(hdul, extver, adapter, (float(x), float(y)))
+    sky = sky_record["level"]
     exptime = _exposure_time(primary)
     factor, conversion, out_bunit = _units_to_cps(str(hdr.get("BUNIT", "")), exptime)
     sci_cps = (sci_cut_native - sky) * factor
@@ -298,8 +333,26 @@ def _package_one_chip(
         "filter": spec.filter_name,
         "unit_conversion": conversion,
         "data_units": out_bunit,
+        # sky_subtracted is in the frame's native units, before the e-/s
+        # conversion (ELECTRONS for ACS/UVIS, e-/s for WFC3/IR).
         "sky_subtracted": sky,
-        "sky_keyword": sky_keyword,
+        "sky_keyword": sky_record["keyword"],
+        "sky_method": sky_record["method"],
+        **(
+            {}
+            if adapter.observatory == "jwst"
+            else {
+                "sky_measured": sky_record["level"],
+                "sky_scatter": sky_record["scatter"],
+                "n_sky_pixels": sky_record["n_pixels"],
+                "sky_exclude_radius_arcsec": sky_record["exclude_radius_arcsec"],
+                # MDRIZSKY as the file holds it, written by MAST's pipeline
+                # drizzle (WFC3/IR: skymethod "match", so only the offset
+                # from the faintest exposure). Kept for comparison; never
+                # subtracted.
+                "mdrizsky": sky_record["mdrizsky"],
+            }
+        ),
         "target_pixel": [float(target_cut_x), float(target_cut_y)],
         "n_masked_pixels": int(bad.sum()),
         "n_cr_pixels": int(cr_mask.sum()),
@@ -315,11 +368,11 @@ def _package_one_chip(
             "rms_dec_mas": float(hdr["RMS_DEC"]) if "RMS_DEC" in hdr else None,
             "nmatches": int(hdr["NMATCHES"]) if "NMATCHES" in hdr else None,
         },
-        "psf": _frame_psf(hdul, extver, spec, adapter, chip_dir),
+        "psf": _frame_psf(hdul, extver, spec, adapter, chip_dir, sky),
     }
 
 
-def _frame_psf(hdul, extver, spec, adapter, chip_dir: Path) -> Dict:
+def _frame_psf(hdul, extver, spec, adapter, chip_dir: Path, sky=None) -> Dict:
     """Native ePSF for one chip; writes psf files when viable.
 
     Back-end follows ``spec.psf_backend``: "starred" (Tier-1b super-sampled ePSF
@@ -332,13 +385,13 @@ def _frame_psf(hdul, extver, spec, adapter, chip_dir: Path) -> Dict:
         from ..psf import starred_epsf as starred_mod
 
         psf, psf_full, diag = starred_mod.build_starred_frame_epsf(
-            hdul, extver, spec, adapter
+            hdul, extver, spec, adapter, sky=sky
         )
     else:
         from ..psf import frame_epsf as frame_epsf_mod
 
         psf, psf_full, diag = frame_epsf_mod.build_frame_epsf(
-            hdul, extver, spec, adapter
+            hdul, extver, spec, adapter, sky=sky
         )
     if psf is not None:
         # Plain kernels, mirroring the mosaic PSF products (no WCS — the

@@ -481,6 +481,28 @@ def _acquire_section(record: Dict) -> List[str]:
                          f"{_fmt(f.get('postarg1'))}, {_fmt(f.get('postarg2'))}", _fmt(f.get("orientat")),
                          f.get("wcsname")))
         lines += _table(("file", "exptime (s)", "date", "dither offset (arcsec)", "roll (deg)", "WCS"), rows)
+        sky_rows = [
+            (f.get("file"), _fmt(c.get("extver")), _fmt(c.get("sky_measured")), _fmt(c.get("sky_scatter")),
+             _fmt(c.get("n_sky_pixels")), _fmt(c.get("mdrizsky")), _fmt(c.get("bunit")))
+            for f in facts for c in (f.get("chips") or [])
+            if "sky_measured" in c or "sky_error" in c
+        ]
+        if sky_rows:
+            lines.append("")
+            lines.append(
+                "Sky per chip, in the chip's own units. The measured sky is a sigma-clipped median of the "
+                "chip's good pixels with sources and the target's surroundings masked; the per-exposure "
+                "frame products subtract it. MDRIZSKY is the keyword in the file, written by MAST's "
+                "pipeline: on WFC3/IR it holds only each exposure's offset from the faintest one, not "
+                "the sky."
+            )
+            lines.append("")
+            lines += _table(("file", "chip", "measured sky", "clipped scatter", "sky pixels", "MDRIZSKY",
+                             "units"), sky_rows)
+            errors = [f"{f.get('file')} chip {c.get('extver')}: {c['sky_error']}"
+                      for f in facts for c in (f.get("chips") or []) if c.get("sky_error")]
+            if errors:
+                lines.append("Sky not measured: " + "; ".join(errors) + ".")
     else:
         lines.append("Files: " + _fmt(a.get("exposures")) + ". (Per-exposure times and dithers were not "
                      "recorded by this older reduction.)")

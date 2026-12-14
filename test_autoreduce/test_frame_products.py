@@ -22,8 +22,13 @@ def _frame_hdul(
     sip=False,
     chip2_far=False,
     shape=(200, 200),
+    target_value=None,
 ):
-    """Synthetic calibrated MEF: PRIMARY + (SCI, ERR, DQ) per chip, TAN WCS."""
+    """Synthetic calibrated MEF: PRIMARY + (SCI, ERR, DQ) per chip, TAN WCS.
+
+    SCI is ``sci_value`` everywhere (the chip's sky, which the frame products
+    measure), except a 53 x 53 px box about the target at ``target_value``
+    when given. ``mdrizsky`` only sets the header keyword."""
     from astropy.io import fits
     from astropy.wcs import WCS
 
@@ -52,6 +57,9 @@ def _frame_hdul(
             hdr["A_2_0"] = 1.0e-8
             hdr["B_0_2"] = 1.0e-8
         sci = np.full(shape, sci_value)
+        if target_value is not None:
+            # The target projects to 0-based pixel (99.5, 99.5) (crpix 100.5).
+            sci[73:127, 73:127] = target_value
         err = np.full(shape, err_value)
         dq = np.zeros(shape, dtype=np.int32)
         hdus += [
@@ -66,6 +74,15 @@ def _write_exposure(tmp_path, name="j8pu42vlq_flc.fits", **kwargs):
     path = tmp_path / name
     _frame_hdul(**kwargs).writeto(path)
     return path
+
+
+@pytest.fixture(autouse=True)
+def small_sky_exclusion(monkeypatch):
+    """The synthetic chips are 10-20 arcsec across, smaller than the 15 arcsec
+    sky exclusion radius real chips use; shrink it so the sky is measurable."""
+    from autoreduce.sky import exposure as exposure_mod
+
+    monkeypatch.setattr(exposure_mod, "EXCLUDE_RADIUS_ARCSEC", 1.5)
 
 
 def _spec(**extra):
@@ -150,10 +167,14 @@ class TestFrameProducts:
     def test_units_electrons_divided_by_exptime(self, no_cr, tmp_path):
         from astropy.io import fits
 
-        _run(tmp_path, [_write_exposure(tmp_path)])
+        # The chip's sky is 40 e-; MDRIZSKY says 3 e- (a matching offset).
+        exposure = _write_exposure(
+            tmp_path, sci_value=40.0, target_value=140.0, mdrizsky=3.0
+        )
+        _run(tmp_path, [exposure])
         chip_dir = tmp_path / "out" / "frames" / "j8pu42vlq_chip1"
         with fits.open(chip_dir / "data.fits") as hdul:
-            # (140 e- - 40 e- sky) / 500 s
+            # (140 e- - 40 e- measured sky) / 500 s
             assert hdul[0].data[25, 25] == pytest.approx(0.2)
             assert hdul[0].header["BUNIT"] == "ELECTRONS/S"
         with fits.open(chip_dir / "noise_map.fits") as hdul:
@@ -161,7 +182,33 @@ class TestFrameProducts:
         entry = _manifest(tmp_path)["frames"][0]
         assert entry["unit_conversion"] == "SCI,ERR / EXPTIME"
         assert entry["sky_subtracted"] == pytest.approx(40.0)
-        assert entry["sky_keyword"] == "MDRIZSKY"
+        assert entry["sky_measured"] == pytest.approx(40.0)
+        assert entry["sky_scatter"] == pytest.approx(0.0)
+        assert entry["n_sky_pixels"] > 1000
+        assert entry["mdrizsky"] == pytest.approx(3.0)
+        assert entry["sky_keyword"] is None
+        assert "sigma-clipped median" in entry["sky_method"]
+
+    def test_measured_sky_not_mdrizsky_is_subtracted(self, no_cr, tmp_path):
+        """The F160W case: MDRIZSKY 0 (the faintest exposure's matching
+        offset) on a chip whose blank sky is 0.45 e-/s with noise."""
+        from astropy.io import fits
+
+        hdul = _frame_hdul(
+            nchips=1, bunit="ELECTRONS/S", sci_value=0.45, err_value=0.04,
+            mdrizsky=0.0, target_value=1.45,
+        )
+        rng = np.random.default_rng(3)
+        hdul["SCI", 1].data = hdul["SCI", 1].data + rng.normal(0.0, 0.04, (200, 200))
+        path = tmp_path / "j8pu42vlq_flc.fits"
+        hdul.writeto(path)
+        _run(tmp_path, [path])
+        entry = _manifest(tmp_path)["frames"][0]
+        assert entry["mdrizsky"] == 0.0
+        assert entry["sky_measured"] == pytest.approx(0.45, abs=0.002)
+        assert entry["sky_scatter"] == pytest.approx(0.04, rel=0.1)
+        with fits.open(tmp_path / "out" / "frames" / "j8pu42vlq_chip1" / "data.fits") as f:
+            assert np.median(f[0].data[20:31, 20:31]) == pytest.approx(1.0, abs=0.02)
 
     def test_cps_input_needs_no_conversion(self, no_cr, tmp_path):
         from astropy.io import fits
@@ -169,9 +216,10 @@ class TestFrameProducts:
         exposure = _write_exposure(
             tmp_path,
             bunit="ELECTRONS/S",
-            sci_value=0.25,
+            sci_value=0.05,
+            target_value=0.25,
             err_value=0.01,
-            mdrizsky=0.05,
+            mdrizsky=0.0,
         )
         _run(tmp_path, [exposure])
         chip_dir = tmp_path / "out" / "frames" / "j8pu42vlq_chip1"

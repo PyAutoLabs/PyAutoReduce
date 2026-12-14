@@ -249,6 +249,7 @@ def build_starred_frame_epsf(
     spec,
     adapter,
     subsampling: int = 2,
+    sky: Optional[float] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Dict]:
     """Tier-1b native-pixel STARRED ePSF for one calibrated frame (frame-products
     mode). Mirrors :func:`frame_epsf.build_frame_epsf`'s contract: returns
@@ -269,7 +270,7 @@ def build_starred_frame_epsf(
 
     starred = _require_starred()  # loud if the optional GPL/JAX extra is absent
     work, err, found, n_patched, _primary, _target_xy, _det_shape = _prepare_frame(
-        hdul, extver, spec, adapter
+        hdul, extver, spec, adapter, sky=sky
     )
     if err is None:
         raise ValueError(

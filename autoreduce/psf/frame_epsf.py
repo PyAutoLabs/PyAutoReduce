@@ -94,7 +94,9 @@ def _select_frame_stars(work, dq, hdr, primary, adapter, selection, target_xy):
     return found, {"method": "rate_cut" if peak_max is not None else "none", "peak_max": peak_max}
 
 
-def _prepare_frame(hdul, extver: int, spec: TargetSpec, adapter: InstrumentAdapter):
+def _prepare_frame(
+    hdul, extver: int, spec: TargetSpec, adapter: InstrumentAdapter, sky=None
+):
     """Shared native-frame preprocessing for the per-frame PSF back-ends.
 
     Returns ``(work, err, found, n_patched)`` — the sky-subtracted, DQ-patched
@@ -110,17 +112,27 @@ def _prepare_frame(hdul, extver: int, spec: TargetSpec, adapter: InstrumentAdapt
     follows the per-observatory DQ policy: HST bits all mark suspect data; JWST
     informational bits (JUMP_DET etc.) ride good pixels — patching those would
     smooth large fractions of a NIRCam chip, so only DO_NOT_USE is patched.
+
+    The sky subtracted is the frame products' (:func:`frames.frame_sky`): on
+    HST measured on the full chip, since ``MDRIZSKY`` is not the sky; on JWST
+    skymatch's ``BKGLEVEL``. ``sky`` passes in a level already measured for
+    this chip (the frame-products caller), so it is measured once.
     """
     from astropy.wcs import WCS
-
-    from ..package.frames import _sky_level
 
     sci_hdu = hdul["SCI", extver]
     dq = hdul["DQ", extver].data
     hdr = sci_hdu.header
     primary = hdul[0].header
 
-    sky, _ = _sky_level(primary, hdr)
+    # The target's position, through the full distortion model the cutout
+    # uses: the sky's exclusion disc and the star selection's exclusion.
+    wcs_full = WCS(hdr, fobj=hdul, naxis=2)
+    x, y = wcs_full.world_to_pixel_values(spec.ra, spec.dec)
+    if sky is None:
+        from ..package.frames import frame_sky
+
+        sky = frame_sky(hdul, extver, adapter, (float(x), float(y)))["level"]
     work = sci_hdu.data.astype(float) - sky
     if adapter.observatory == "jwst":
         bad = (dq & 1) != 0
@@ -139,10 +151,7 @@ def _prepare_frame(hdul, extver: int, spec: TargetSpec, adapter: InstrumentAdapt
     except KeyError:
         err = None
 
-    # Exclude stars near the target itself, exactly as the mosaic path does;
-    # the full-distortion projection is the same one the cutout uses.
-    wcs_full = WCS(hdr, fobj=hdul, naxis=2)
-    x, y = wcs_full.world_to_pixel_values(spec.ra, spec.dec)
+    # Exclude stars near the target itself, exactly as the mosaic path does.
     selection = stars_mod.StarSelection()
     found, saturation = _select_frame_stars(
         work, dq, hdr, primary, adapter, selection, (float(x), float(y))
@@ -165,16 +174,18 @@ def build_frame_epsf(
     extver: int,
     spec: TargetSpec,
     adapter: InstrumentAdapter,
+    sky: Optional[float] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Dict]:
     """
     Tier-1 ePSF from one calibrated frame's full chip.
 
     Returns ``(psf, psf_full, diagnostics)``; ``(None, None, diagnostics)``
     when fewer than the minimum usable stars survive — the caller records
-    the outcome and ships the frame without PSF products.
+    the outcome and ships the frame without PSF products. ``sky``: the
+    chip's sky if already measured (see :func:`_prepare_frame`).
     """
     work, _err, found, n_patched, primary, target_xy, det_shape = _prepare_frame(
-        hdul, extver, spec, adapter
+        hdul, extver, spec, adapter, sky=sky
     )
 
     cr_screen = "DQ-patched" if n_patched else "shape-cuts-only"

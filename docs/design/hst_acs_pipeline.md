@@ -103,6 +103,10 @@ lens modeling works in relative arcseconds.
 **Default behaviour.** AstroDrizzle with the STScI-recommended flow: sky
 matching (`skymethod='globalmin+match'`), cosmic-ray rejection (`driz_cr`,
 median-combine baseline), final drizzle of all exposures onto one grid.
+If the match step fails, drizzlepac quietly falls back to `globalmin`. The
+drizzle stage checks the log for that and stops with `SkyMatchFallbackError`
+(`autoreduce/drizzle/sky_check.py`, PyAutoReduce#127). It records the method
+actually used under `drizzle.sky` in `reduction.json`.
 
 **Lensing deviations (each justified):**
 

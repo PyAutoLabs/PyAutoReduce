@@ -60,7 +60,20 @@ local_scheme = "no-local-version"
 [project.optional-dependencies]
 # The STScI HST stack is heavy and pins its own dependency tree; it is only
 # needed to run reductions, not to import autoreduce or work with its outputs.
-hst = ["drizzlepac>=3.5", "drizzle>=2.0"]  # standalone resampler: inject stage
+#
+# spherical_geometry <1.4 (PyAutoReduce#127): stsci.skypac <=1.0.12 (latest,
+# and its main branch as of 2026-12) calls SphericalPolygon.iter_polygons_flat(),
+# which spherical_geometry 1.4.0 removed. drizzlepac catches the AttributeError
+# and silently swaps skymethod "globalmin+match" for "globalmin"; the drizzle
+# stage now raises on that (autoreduce/drizzle/sky_check.py). tweakwcs >=0.9.1
+# requires spherical_geometry>=1.4, so the resolver takes tweakwcs 0.9.0; the
+# cap is explicit so that trade is visible. Lift both when skypac is fixed.
+hst = [
+    "drizzlepac>=3.5",
+    "spherical_geometry>=1.3.5,<1.4",
+    "tweakwcs>=0.8.7,<0.9.1",
+    "drizzle>=2.0",  # standalone resampler: inject stage
+]
 # Keck/NIRC2 ground-based path: KOA archive access plus the standalone
 # drizzle resampler (also shipped inside drizzlepac/jwst).
 keck = ["pykoa>=1.7", "drizzle>=2.0"]

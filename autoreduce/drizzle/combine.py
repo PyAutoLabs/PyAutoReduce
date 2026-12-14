@@ -195,6 +195,7 @@ def combine(
     from drizzlepac import astrodrizzle
 
     from ._common import chdir_scratch, combine_provenance
+    from . import sky_check
 
     # Drizzlepac lowercases output filenames internally, which breaks absolute
     # paths containing capitals on case-sensitive filesystems — so run inside
@@ -208,11 +209,17 @@ def combine(
     # Absolute before the chdir: the run is inside the scratch dir (PyAutoReduce#119).
     inputs = [os.path.abspath(p) for p in exposures]
     with chdir_scratch(output_dir) as output_dir:
-        astrodrizzle.AstroDrizzle(
-            input=inputs,
-            output=output_name,
-            **kwargs,
-        )
+        runfile = output_dir / kwargs.get("runfile", sky_check.DEFAULT_RUNFILE)
+        with sky_check.watch_drizzlepac_log(runfile) as log_lines:
+            astrodrizzle.AstroDrizzle(
+                input=inputs,
+                output=output_name,
+                **kwargs,
+            )
+    # No silent globalmin when matching was asked for (PyAutoReduce#127).
+    sky_record = sky_check.check_sky_method(
+        kwargs, log_lines, sky_check.skypac_polygon_api_present()
+    )
     output_root = str(output_dir / output_name)
 
     def _one(suffix: str) -> Path:
@@ -229,6 +236,7 @@ def combine(
     tail = {
         "cr_method": spec.cr_method,
         "dq_bits": dq_bits_provenance(spec, adapter, len(exposures)),
+        "sky": sky_record,
     }
     if per_frame_cr is not None:
         tail["per_frame_cr"] = per_frame_cr
@@ -267,17 +275,23 @@ def combine_star_pass(
     from drizzlepac import astrodrizzle
 
     from ._common import chdir_scratch
+    from . import sky_check
 
     output_name = f"{spec.name}_{spec.filter_name}_starpass".lower()
     kwargs = star_pass_kwargs_for(spec, adapter, len(exposures))
     # Absolute before the chdir: the run is inside the scratch dir (PyAutoReduce#119).
     inputs = [os.path.abspath(p) for p in exposures]
     with chdir_scratch(output_dir) as output_dir:
-        astrodrizzle.AstroDrizzle(
-            input=inputs,
-            output=output_name,
-            **kwargs,
-        )
+        runfile = output_dir / kwargs.get("runfile", sky_check.DEFAULT_RUNFILE)
+        with sky_check.watch_drizzlepac_log(runfile) as log_lines:
+            astrodrizzle.AstroDrizzle(
+                input=inputs,
+                output=output_name,
+                **kwargs,
+            )
+    sky_check.check_sky_method(
+        kwargs, log_lines, sky_check.skypac_polygon_api_present()
+    )
     hits = sorted(glob.glob(f"{output_dir / output_name}*_sci.fits"))
     if len(hits) != 1:
         raise FileNotFoundError(

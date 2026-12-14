@@ -94,18 +94,61 @@ def _sci_extensions(hdul) -> List:
     return [hdu for hdu in hdul if hdu.name == "SCI"]
 
 
-def exposure_facts(paths: Sequence[Path]) -> List[Dict]:
+def _chip_sky_fields(hdul, hdu, spec, adapter) -> Dict:
+    """
+    The measured sky of one HST chip for ``exposure_facts``
+    (:func:`autoreduce.sky.exposure.hst_chip_sky`): level, clipped scatter,
+    pixel count and method, in the chip's own units (``bunit``). Recorded,
+    never raised: a chip whose sky cannot be measured keeps the reason in
+    ``sky_error``.
+    """
+    from astropy.wcs import WCS
+
+    from ..sky.exposure import hst_chip_sky
+
+    out = {"bunit": _value(hdu.header, "BUNIT")}
+    try:
+        wcs = WCS(hdu.header, fobj=hdul, naxis=2)
+        x, y = wcs.world_to_pixel_values(spec.ra, spec.dec)
+        sky = hst_chip_sky(hdul, int(hdu.ver), (float(x), float(y)), adapter.native_scale)
+    except Exception as exc:  # noqa: BLE001 - provenance records, never raises
+        out["sky_error"] = f"{type(exc).__name__}: {exc}"
+        return out
+    out.update(
+        sky_measured=sky["level"],
+        sky_scatter=sky["scatter"],
+        n_sky_pixels=sky["n_pixels"],
+        sky_method=sky["method"],
+    )
+    return out
+
+
+def exposure_facts(paths: Sequence[Path], spec=None, adapter=None) -> List[Dict]:
     """
     The facts each combined exposure contributes, read from its own headers.
 
     Exposure time, the commanded dither offset (POSTARG), roll (ORIENTAT)
     and the WCS solution the exposure was aligned with identify what was
-    combined; MDRIZSKY is the sky AstroDrizzle subtracted from each chip, so
-    this must run after the drizzle stage, which writes it into the inputs.
-    Keys a header does not carry are recorded as None, never guessed.
+    combined. Keys a header does not carry are recorded as None, never
+    guessed.
+
+    Sky, per chip: ``mdrizsky`` is the ``MDRIZSKY`` keyword as the file
+    holds it. That is not the sky. MAST's pipeline wrote it, and for WFC3/IR
+    its MDRIZTAB uses ``skymethod="match"``, which records only each
+    exposure's offset from the faintest one (0.00-0.10 e-/s on slacs1430+4105
+    F160W against a blank sky of 0.44-0.54 e-/s); the library's own drizzle
+    does not rewrite the keyword in its inputs (see
+    :mod:`autoreduce.sky.exposure`). Given ``spec`` and an HST ``adapter``,
+    each chip also records the sky measured on it (``sky_measured``,
+    ``sky_scatter``, ``n_sky_pixels``, ``sky_method``, units ``bunit``).
     """
     from astropy.io import fits
 
+    measure = (
+        spec is not None
+        and adapter is not None
+        and getattr(adapter, "observatory", None) == "hst"
+    )
     facts = []
     for path in paths:
         with fits.open(path) as hdul:
@@ -132,6 +175,11 @@ def exposure_facts(paths: Sequence[Path]) -> List[Dict]:
                             "ccdchip": _value(hdu.header, "CCDCHIP"),
                             "mdrizsky": _value(hdu.header, "MDRIZSKY"),
                             "photflam": _value(hdu.header, "PHOTFLAM"),
+                            **(
+                                _chip_sky_fields(hdul, hdu, spec, adapter)
+                                if measure
+                                else {}
+                            ),
                         }
                         for hdu in scis
                     ],

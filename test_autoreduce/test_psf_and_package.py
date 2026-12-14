@@ -612,6 +612,51 @@ def test_exposure_facts_read_from_the_exposure_headers(tmp_path):
     assert [c["ccdchip"] for c in first["chips"]] == [2, 1]
 
 
+def test_exposure_facts_measure_each_hst_chip_sky(tmp_path):
+    """PyAutoReduce#125: given the target and an HST adapter, each chip
+    records the sky measured on it beside the file's MDRIZSKY."""
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    from autoreduce import instruments
+    from autoreduce.package.provenance import exposure_facts
+    from autoreduce.target import TargetSpec
+
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.crval = [150.0, 2.0]
+    wcs.wcs.crpix = [100.5, 100.5]
+    wcs.wcs.cdelt = [-0.128 / 3600.0, 0.128 / 3600.0]
+    rng = np.random.default_rng(5)
+    hdus = [fits.PrimaryHDU()]
+    sci = fits.ImageHDU(0.45 + rng.normal(0.0, 0.04, (400, 400)), header=wcs.to_header(),
+                        name="SCI", ver=1)
+    sci.header["MDRIZSKY"] = 0.0
+    sci.header["BUNIT"] = "ELECTRONS/S"
+    hdus += [sci, fits.ImageHDU(np.full((400, 400), 0.04), name="ERR", ver=1),
+             fits.ImageHDU(np.zeros((400, 400), np.int16), name="DQ", ver=1)]
+    path = tmp_path / "ia1l99cbq_flt.fits"
+    fits.HDUList(hdus).writeto(path)
+
+    spec = TargetSpec(name="t", ra=150.0, dec=2.0, instrument="wfc3_ir", filter_name="F160W")
+    (fact,) = exposure_facts([path], spec, instruments.get("wfc3_ir"))
+    (chip,) = fact["chips"]
+    assert chip["mdrizsky"] == 0.0
+    assert chip["sky_measured"] == pytest.approx(0.45, abs=0.003)
+    assert chip["sky_scatter"] == pytest.approx(0.04, rel=0.1)
+    assert chip["n_sky_pixels"] > 1000
+    assert chip["bunit"] == "ELECTRONS/S"
+    assert "sigma-clipped median" in chip["sky_method"]
+
+    # A chip with too little sky records why, and the facts are still written.
+    (fact,) = exposure_facts(
+        [_synthetic_flc(tmp_path / "small_flc.fits", "j9op14ohq", 0.0, 87.0)],
+        spec,
+        instruments.get("acs_wfc"),
+    )
+    assert all("sky_error" in c and "sky_measured" not in c for c in fact["chips"])
+
+
 def test_exposure_facts_record_missing_keys_as_none(tmp_path):
     from astropy.io import fits
 

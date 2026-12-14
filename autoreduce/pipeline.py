@@ -1054,15 +1054,16 @@ def _record_exposure_state(ctx: _StageContext, header) -> None:
     Per-exposure facts and the calibration state, read from the combined
     exposures' own headers (PyAutoReduce#93).
 
-    Runs straight after the science drizzle: AstroDrizzle writes the sky it
-    subtracted (MDRIZSKY) into its inputs, and the CRDS sync has already
-    written the context and reference assignments, so the headers now hold
-    what the shipped mosaic used. It must run before the PSF stage, whose
-    optional no-CR star pass drizzles the same inputs again and rewrites
-    MDRIZSKY. `acquire.exposures` keeps its list of file names.
+    Runs straight after the science drizzle, when the CRDS sync has already
+    written the context and reference assignments, so the headers hold what
+    the shipped mosaic used, and before the PSF stage, whose optional no-CR
+    star pass drizzles the same inputs again. Each HST chip's sky is
+    measured on the chip and recorded beside its MDRIZSKY keyword, which is
+    MAST's value and not the sky (see `provenance.exposure_facts`).
+    `acquire.exposures` keeps its list of file names.
     """
     ctx.record["acquire"]["exposure_facts"] = provenance_mod.exposure_facts(
-        ctx.exposures
+        ctx.exposures, ctx.spec, ctx.adapter
     )
     # The chips' sky footprints, for the report's footprint panel (recorded,
     # never raised: a footprint is a picture, not a product).

@@ -3,14 +3,18 @@
 What every FITS file PyAutoReduce writes promises about its sky frame, so a
 consumer never has to guess. Phase 1b of the `data-reduction` epic (rule R8,
 PyAutoReduce#103). It is the producer side of the `north-up-imaging-staged`
-epic (PyAutoMind `active/north_up_imaging_staged.md`, PyAutoArray#737), whose
-`orientation="wcs"` import in PyAutoArray reads these products.
+epic (PyAutoMind `complete/2026/12/north-up-imaging-staged.md`, PyAutoArray#737).
+PyAutoArray's north-up load, `orientation="wcs"`, reads these products. It is
+the default `.fits` load since 2026.12.14.1 (PyAutoArray#745), so
+`aa.Imaging.from_fits` loads them north-up without being asked.
 
 Enforced by `test_autoreduce/test_fits_contract.py` (pure astropy, no PyAuto*
 import, rule R2). The facts are recorded per dataset in `reduction.json` under
 `sky_frame` (`autoreduce/package/frame_facts.py`). The workspace guide
 `autoreduce_workspace/scripts/guides/fits_contract.py` loads a real reduction
-with `aa.Imaging.from_fits(..., orientation="wcs")`.
+with `aa.Imaging.from_fits(..., orientation="wcs")`, passing the default
+explicitly so it also runs with the `fits: default_orientation: native` config
+option.
 
 ## Mosaic products
 
@@ -55,8 +59,11 @@ The **PSF products** (`psf.fits`, `psf_full.fits`, and Keck's
 `psf_candidate_*.fits`) are kernels, not sky images. They carry no WCS. Their
 rows and columns run the same way as `data.fits`, because they are built from
 stars on the same mosaic grid. `psf.fits` and `psf_full.fits` carry `PIXSCALE`
-and the instrument and filter cards. PyAutoArray's `orientation="wcs"` load
-gives a companion with no WCS the data's row order, which is right for these.
+and the instrument and filter cards. Inside `Imaging.from_fits`, a companion
+with no WCS follows the data's resolved row order, which is right for these. A
+standalone load of a kernel (no WCS, no `PYROWS` card) is refused by the
+default load; load it with `orientation="native"`, which keeps the rows as
+they are on disk.
 
 ### What each adapter writes
 
@@ -85,12 +92,12 @@ gives a companion with no WCS the data's row order, which is right for these.
    assumption rather than by locating the target (`keck_ao.md`, open items).
 
    Real NIRC2 products always carry a small rotation (at least the camera
-   offset), so the `orientation="wcs"` import refuses them as rotated. Load
-   them with `orientation="native"`, as before. If any frame lacks ROTPOSN or
+   offset), so the default `orientation="wcs"` load refuses them as rotated.
+   Load them with an explicit `orientation="native"`. If any frame lacks ROTPOSN or
    INSTANGL, records a ROTMODE other than position angle, or the frames' PAs
    differ by more than 0.01 deg, the delivered `data.fits`, `noise_map.fits`
-   and `weight.fits` carry no celestial WCS at all, so the import refuses them
-   too. `reduction.json` `sky_frame` records `wcs_from_rotator`, the PA and its
+   and `weight.fits` carry no celestial WCS at all, so the default load refuses
+   them too. `reduction.json` `sky_frame` records `wcs_from_rotator`, the PA and its
    source (`pa_source`), or the reason there is no WCS (`no_wcs_reason`), and a
    caveat. `pixels_follow_wcs` is true when the label came from the rotator;
    `conforms` stays false unless the label is genuinely north-up. The real fix
@@ -99,8 +106,8 @@ gives a companion with no WCS the data's row order, which is right for these.
    keeps both NIRC2 known-answer cases `xfail(strict=True)`: the rotated case
    is not north-up, and the unrotated case fails on the CRVAL assumption.
 2. **SDSS survey cutouts are not north-up.** The fetcher cuts the SDSS frame
-   and keeps its scan-aligned, rotated WCS. The `orientation="wcs"` import
-   correctly refuses it. Survey cutouts are colour context, not modelling
+   and keeps its scan-aligned, rotated WCS. The default `orientation="wcs"`
+   load correctly refuses it. Survey cutouts are colour context, not modelling
    inputs (`surveys.md`). Making them conform would mean reprojecting, which is
    out of scope here. The test marks it `xfail(strict=True)`. `reduction.json`
    records each band's frame under `sky_frame.bands`.
@@ -129,7 +136,8 @@ The conformance test asserts the card is absent from every product, and
 
 Per-exposure products (`frames/`) stay in the **detector frame**: rotated,
 possibly flipped, with non-square pixels (WFC3/IR is 0.1357" x 0.1214"). The
-north-up import refuses them by design, and they are not made to conform. They
+default north-up load refuses them by design, and they are not made to
+conform. Load one with an explicit `orientation="native"`. They
 declare their frame in two places, and in no third convention:
 
 1. **The header WCS** of each frame cutout: the frame's own SIP WCS
@@ -184,4 +192,4 @@ cosmos_web_ring. The workspace guide shows the recognition step.
 
 A change to the frame of any product changes how PyAutoArray reads it. Update
 this document, the conformance test, and the "Linked epics" entry in
-PyAutoMind `active/north_up_imaging_staged.md` together.
+PyAutoMind `complete/2026/12/north-up-imaging-staged.md` together.

@@ -98,8 +98,32 @@ class TestWatchLog:
         assert sky_check.sky_fallback_detected(lines)
 
 
-def _fake_drizzlepac(monkeypatch, fallback: bool, calls: list):
-    """A drizzlepac.astrodrizzle stand-in that writes _sci/_wht products."""
+class _FakeChip:
+    def __init__(self, sky):
+        self.subtractedSky = sky
+
+
+class _FakeImageObject:
+    """drizzlepac.imageObject.baseImageObject's shape: ``_image[ext, chip].subtractedSky``."""
+
+    def __init__(self, filename, skies):
+        self._filename = filename
+        self.scienceExt = "SCI"
+        self._image = {("SCI", c): _FakeChip(v) for c, v in skies.items()}
+
+    def buildIVMmask(self, chip, dqarr, scale):
+        return np.ones((2, 2), np.float32)
+
+
+def _fake_drizzlepac(monkeypatch, fallback: bool, calls: list, ivm_sky=None):
+    """
+    A drizzlepac stand-in that writes _sci/_wht products. With ``ivm_sky``
+    (``{file name: {chip: sky}}``) and an IVM weight type it builds each
+    input's IVM weight map through ``imageObject.baseImageObject`` with that
+    ``subtractedSky``, as drizzlepac's final drizzle does.
+    """
+    image_object = types.ModuleType("drizzlepac.imageObject")
+    image_object.baseImageObject = _FakeImageObject
 
     def AstroDrizzle(input, output, **kwargs):
         calls.append(kwargs)
@@ -107,6 +131,12 @@ def _fake_drizzlepac(monkeypatch, fallback: bool, calls: list):
             logging.getLogger("drizzlepac.sky").warning(
                 'Reverting sky computation to "localmin" from "%s', kwargs["skymethod"]
             )
+        if ivm_sky is not None and kwargs.get("final_wht_type") == "IVM":
+            for path in input:
+                skies = ivm_sky[str(path).split("/")[-1]]
+                img = image_object.baseImageObject(path, skies)
+                for chip in skies:
+                    img.buildIVMmask(chip, None, 1.0)
         for suffix in ("_sci.fits", "_wht.fits"):
             fits.PrimaryHDU(np.ones((20, 20), np.float32)).writeto(f"{output}{suffix}")
 
@@ -114,8 +144,19 @@ def _fake_drizzlepac(monkeypatch, fallback: bool, calls: list):
     astrodrizzle.AstroDrizzle = AstroDrizzle
     pkg = types.ModuleType("drizzlepac")
     pkg.astrodrizzle = astrodrizzle
+    pkg.imageObject = image_object
     monkeypatch.setitem(sys.modules, "drizzlepac", pkg)
     monkeypatch.setitem(sys.modules, "drizzlepac.astrodrizzle", astrodrizzle)
+    monkeypatch.setitem(sys.modules, "drizzlepac.imageObject", image_object)
+
+
+def _write_flt(path, mdrizsky):
+    """A one-chip exposure whose SCI header carries ``mdrizsky`` (None: no keyword)."""
+    sci = fits.ImageHDU(np.zeros((4, 4), np.float32), name="SCI", ver=1)
+    if mdrizsky is not None:
+        sci.header["MDRIZSKY"] = mdrizsky
+    fits.HDUList([fits.PrimaryHDU(), sci]).writeto(path)
+    return path
 
 
 def _ir_spec():
@@ -141,10 +182,68 @@ class TestCombineStage:
     def test_combine_records_the_sky_method(self, tmp_path, monkeypatch):
         _fake_drizzlepac(monkeypatch, fallback=False, calls=[])
         adapter = instruments.get("wfc3_ir")
-        exposures = [tmp_path / "a_flt.fits", tmp_path / "b_flt.fits"]
+        exposures = [_write_flt(tmp_path / f"{n}_flt.fits", 0.0) for n in "ab"]
         _, _, prov = combine_mod.combine(exposures, _ir_spec(), adapter, tmp_path / "work")
         assert prov["sky"]["skymethod_used"] == "globalmin+match"
         assert prov["sky"]["sky_match_fallback"] is False
+
+    def test_combine_records_the_ivm_sky_per_chip(self, tmp_path, monkeypatch):
+        """
+        PyAutoReduce#129: ``drizzle.sky.chips`` holds the sky each chip's
+        science IVM used (``subtractedSky``), not the header MDRIZSKY, which
+        on WFC3/IR is MAST's match offset (0 on one exposure).
+        """
+        ivm = {"a_flt.fits": {1: 0.5447}, "b_flt.fits": {1: 0.4501}}
+        _fake_drizzlepac(monkeypatch, fallback=False, calls=[], ivm_sky=ivm)
+        exposures = [_write_flt(tmp_path / "a_flt.fits", 0.0946),
+                     _write_flt(tmp_path / "b_flt.fits", 0.0)]
+        _, _, prov = combine_mod.combine(
+            exposures, _ir_spec(), instruments.get("wfc3_ir"), tmp_path / "work"
+        )
+        assert prov["sky"]["chips"] == [
+            {"file": "a_flt.fits", "extver": 1, "sky": 0.5447, "header_mdrizsky": 0.0946},
+            {"file": "b_flt.fits", "extver": 1, "sky": 0.4501, "header_mdrizsky": 0.0},
+        ]
+        assert prov["sky"]["chips_source"] == sky_check.CHIP_SKY_FROM_IVM
+        # The wrapper is gone after the run.
+        assert sys.modules["drizzlepac.imageObject"].baseImageObject.buildIVMmask is (
+            _FakeImageObject.buildIVMmask
+        )
+
+    def test_combine_without_ivm_records_the_header_sky(self, tmp_path, monkeypatch):
+        """Another weight type builds no IVM: the post-run header MDRIZSKY, said so."""
+        _fake_drizzlepac(monkeypatch, fallback=False, calls=[], ivm_sky={})
+        spec = _ir_spec()
+        adapter = instruments.get("wfc3_ir")
+        monkeypatch.setitem(adapter.default_drizzle_kwargs, "final_wht_type", "EXP")
+        exposures = [_write_flt(tmp_path / "a_flt.fits", 0.3),
+                     _write_flt(tmp_path / "b_flt.fits", None)]
+        _, _, prov = combine_mod.combine(exposures, spec, adapter, tmp_path / "work")
+        assert [c["sky"] for c in prov["sky"]["chips"]] == [0.3, 0.0]
+        assert prov["sky"]["chips_source"] == sky_check.CHIP_SKY_FROM_HEADER
+
+
+class TestChipSkyRecord:
+    def test_ivm_values_win_over_headers(self):
+        rec = sky_check.chip_sky_record({("a", 1): 1.5, ("a", 2): 1.5}, {("a", 1): 0.1, ("a", 2): None})
+        assert [(c["extver"], c["sky"], c["header_mdrizsky"]) for c in rec["chips"]] == [
+            (1, 1.5, 0.1), (2, 1.5, None)]
+        assert rec["chips_source"] == sky_check.CHIP_SKY_FROM_IVM
+
+    def test_headers_when_no_ivm_was_built(self):
+        rec = sky_check.chip_sky_record({}, {("a", 1): 0.2, ("b", 1): None})
+        assert [c["sky"] for c in rec["chips"]] == [0.2, 0.0]  # drizzlepac reads a missing keyword as 0
+        assert rec["chips_source"] == sky_check.CHIP_SKY_FROM_HEADER
+
+    def test_capture_restores_drizzlepac(self):
+        pytest.importorskip("drizzlepac.imageObject")
+        from drizzlepac import imageObject
+
+        original = imageObject.baseImageObject.buildIVMmask
+        with sky_check.capture_ivm_sky() as captured:
+            assert imageObject.baseImageObject.buildIVMmask is not original
+        assert imageObject.baseImageObject.buildIVMmask is original
+        assert captured == {}
 
     def test_star_pass_raises_on_fallback(self, tmp_path, monkeypatch):
         _fake_drizzlepac(monkeypatch, fallback=True, calls=[])

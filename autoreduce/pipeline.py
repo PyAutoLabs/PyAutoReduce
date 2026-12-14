@@ -1058,8 +1058,9 @@ def _record_exposure_state(ctx: _StageContext, header) -> None:
     written the context and reference assignments, so the headers hold what
     the shipped mosaic used, and before the PSF stage, whose optional no-CR
     star pass drizzles the same inputs again. Each HST chip's sky is
-    measured on the chip and recorded beside its MDRIZSKY keyword, which is
-    MAST's value and not the sky (see `provenance.exposure_facts`).
+    measured on the chip and recorded beside its MDRIZSKY keyword, which by
+    then holds the sky the science drizzle subtracted (see
+    `provenance.exposure_facts`).
     `acquire.exposures` keeps its list of file names.
     """
     ctx.record["acquire"]["exposure_facts"] = provenance_mod.exposure_facts(

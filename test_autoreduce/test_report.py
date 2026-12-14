@@ -597,7 +597,7 @@ def test_rerun_without_frames_archives_the_old_frames(tmp_path):
 
 def test_acquire_section_shows_measured_sky_beside_mdrizsky():
     """PyAutoReduce#125: each chip's measured sky is reported beside the
-    file's MDRIZSKY, which is labelled as not the sky."""
+    file's MDRIZSKY, labelled as the sky the drizzle subtracted."""
     rec = _record()
     facts = rec["acquire"]["exposure_facts"]
     facts[0]["chips"] = [{"extver": 1, "mdrizsky": 0.0956, "sky_measured": 0.5382, "sky_scatter": 0.0394,
@@ -606,7 +606,7 @@ def test_acquire_section_shows_measured_sky_beside_mdrizsky():
                           "sky_error": "InsufficientSkyPixelsError: too few"}]
     text = "\n".join(text_mod._acquire_section(rec))
     assert "| a_flc.fits | 1 | 0.538 | 0.0394 | 761233 | 0.0956 | ELECTRONS/S |" in text
-    assert "not the sky" in text
+    assert "the sky that drizzle subtracted" in text
     assert "Sky not measured: b_flc.fits chip 1: InsufficientSkyPixelsError: too few." in text
 
 

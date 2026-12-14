@@ -11,18 +11,17 @@ calibrated file is not it. Measured on slacs1430+4105 WFC3/IR F160W
   which records only each exposure's offset from the faintest one (that one
   gets 0): 0.096, 0.013, 0.014 and 0.000 e-/s here, against a blank sky of
   0.44-0.54 e-/s.
-- The library's own AstroDrizzle run does not write ``MDRIZSKY`` back into
-  its inputs: on copies with the keyword removed, a full science drizzle
-  left it absent, and six logged library science drizzles of the slacs1430 files
-  left MAST's values in place.
-- The mosaic's sky is near zero for a different reason. The library asks
-  for ``"globalmin+match"``, but the matching step raises inside
-  stsci.skypac (``'SphericalPolygon' object has no attribute
-  'iter_polygons_flat'``) and drizzlepac falls back to ``"globalmin"``
-  (its log says 'Reverting sky computation'). Every exposure then has the
-  same global minimum, 0.450 e-/s, subtracted in memory before drizzling,
-  so the mosaic's sky is close to zero, and the noise model measures the
-  remaining pedestal (exposure c3q's extra 0.09 e-/s, averaged in).
+- With spherical_geometry 1.4 the library's ``"globalmin+match"`` silently
+  fell back to ``"globalmin"`` (stsci.skypac calls the removed
+  ``SphericalPolygon.iter_polygons_flat``), and on that path drizzlepac left
+  MAST's ``MDRIZSKY`` in the inputs. PyAutoReduce#128 pins
+  spherical_geometry <1.4 and stops on the fallback.
+- With matching working, the library's science drizzle writes each chip's
+  sky (global minimum plus that exposure's match offset) back into the
+  inputs' ``MDRIZSKY``: 0.5447, 0.4629, 0.4609 and 0.4501 e-/s here
+  (PyAutoReduce#129). That is close to the measured sky, but it is only as
+  good as the global minimum, and a file packaged without a library drizzle
+  still holds MAST's value.
 
 So the frame products measure the sky directly, the way the F160W
 exposure-level project (``reduce_hst_f160w``, ``flt_imaging.py``) does: a

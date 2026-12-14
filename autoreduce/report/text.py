@@ -492,9 +492,9 @@ def _acquire_section(record: Dict) -> List[str]:
             lines.append(
                 "Sky per chip, in the chip's own units. The measured sky is a sigma-clipped median of the "
                 "chip's good pixels with sources and the target's surroundings masked; the per-exposure "
-                "frame products subtract it. MDRIZSKY is the keyword in the file, written by MAST's "
-                "pipeline: on WFC3/IR it holds only each exposure's offset from the faintest one, not "
-                "the sky."
+                "frame products subtract it. MDRIZSKY is the keyword in the file after the science "
+                "drizzle: the sky that drizzle subtracted (the global minimum plus the exposure's match "
+                "offset)."
             )
             lines.append("")
             lines += _table(("file", "chip", "measured sky", "clipped scatter", "sky pixels", "MDRIZSKY",

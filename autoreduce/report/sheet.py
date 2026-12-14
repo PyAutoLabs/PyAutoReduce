@@ -147,6 +147,10 @@ def _weight_cutout(folder: Path, data_header):
         from astropy.wcs import WCS
 
         wcs = WCS(data_header)
+        if not wcs.has_celestial:
+            # A product shipped without a sky WCS (NIRC2 with no rotator
+            # PA): there is no sky position to cut the work map at.
+            return None
         ny, nx = int(data_header["NAXIS2"]), int(data_header["NAXIS1"])
         centre = wcs.pixel_to_world((nx - 1) / 2, (ny - 1) / 2)
         with fits.open(candidates[0]) as hdul:

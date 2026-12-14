@@ -736,6 +736,9 @@ def _frame_facts_section(record: Dict) -> List[str]:
             ("pixels follow the WCS", _fmt(s.get("pixels_follow_wcs"))),
             ("follows the FITS contract", _fmt(s.get("conforms"))),
             ("units", s.get("units"))]
+    if "wcs_from_rotator" in s:
+        rows.append(("WCS built from the rotator angle", _fmt(s.get("wcs_from_rotator"))))
+        rows.append(("sky PA source", s.get("pa_source") or s.get("no_wcs_reason") or "-"))
     lines += _table(("fact", "value"), rows)
     kp = s.get("kernel_products") or {}
     if kp:

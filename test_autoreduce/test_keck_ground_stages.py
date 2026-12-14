@@ -177,3 +177,85 @@ class TestRegistration:
         # the adapter-owned values the noise model uses.
         assert NIRC2_DETECTOR.gain_e_per_dn == 4.0
         assert NIRC2_DETECTOR.read_noise_e_cds == 38.0
+
+
+class TestRotatorKeywords:
+    """ROTPOSN/INSTANGL/ROTMODE are read when present and never required
+    (PyAutoReduce#123)."""
+
+    def _raw(self, tmp_path, name, **extra):
+        from astropy.io import fits
+
+        header = fits.Header()
+        header["MJD-OBS"] = 59000.0
+        header["ITIME"] = 10.0
+        header["COADDS"] = 6
+        header["DATE-OBS"] = "2020-05-31"
+        for key, value in extra.items():
+            header[key] = value
+        path = tmp_path / name
+        fits.PrimaryHDU(np.zeros((4, 4), np.float32), header=header).writeto(path)
+        return path
+
+    def test_read_when_present(self, tmp_path):
+        from autoreduce.acquire.koa import frame_facts_from_headers
+
+        path = self._raw(
+            tmp_path, "a.fits", ROTPOSN=31.5, INSTANGL=0.7, ROTMODE="position angle"
+        )
+        (fact,) = frame_facts_from_headers([path])
+        assert fact["rotposn"] == pytest.approx(31.5)
+        assert fact["instangl"] == pytest.approx(0.7)
+        assert fact["rotmode"] == "position angle"
+
+    def test_missing_keys_are_none(self, tmp_path):
+        from autoreduce.acquire.koa import frame_facts_from_headers
+
+        (fact,) = frame_facts_from_headers([self._raw(tmp_path, "b.fits")])
+        assert fact["rotposn"] is None
+        assert fact["instangl"] is None
+        assert fact["rotmode"] is None
+
+    def test_narrow_camera_offset_by_epoch(self):
+        from autoreduce.instruments.nirc2 import narrow_camera_rotation_for_mjd
+
+        before = narrow_camera_rotation_for_mjd(DISTORTION_EPOCH_BOUNDARY_MJD - 1.0)
+        after = narrow_camera_rotation_for_mjd(DISTORTION_EPOCH_BOUNDARY_MJD)
+        assert before == (0.252, "Yelda et al. 2010")
+        assert after == (0.262, "Service et al. 2016")
+
+    def test_sky_position_angle_from_headers(self):
+        from astropy.io import fits
+
+        from autoreduce.drizzle.nirc2_combine import sky_position_angle
+
+        def header(rotposn, mjd=59000.0, **extra):
+            h = fits.Header()
+            h["MJD-OBS"] = mjd
+            h["ROTPOSN"] = rotposn
+            h["INSTANGL"] = 0.7
+            for key, value in extra.items():
+                h[key] = value
+            return h
+
+        got = sky_position_angle([header(30.7), header(30.705)])
+        assert got["wcs_from_rotator"] is True
+        assert got["sky_pa_deg"] == pytest.approx(30.2645, abs=1e-9)
+        assert "Service et al. 2016" in got["pa_source"]
+        # Pre-2015 offset.
+        early = sky_position_angle([header(30.7, mjd=56000.0)])
+        assert early["sky_pa_deg"] == pytest.approx(30.252)
+        # Wrap-around agreement: 359.999 and 0.001 are 0.002 deg apart.
+        wrap = sky_position_angle([header(0.7 - 0.263), header(0.7 - 0.261)])
+        assert wrap["wcs_from_rotator"] is True
+        assert wrap["sky_pa_deg"] == pytest.approx(0.0, abs=1e-9)
+        # Disagreeing, missing and non-PA-mode frames fall back with a reason.
+        bad = sky_position_angle([header(30.7), header(31.7)])
+        assert bad["wcs_from_rotator"] is False and "disagree" in bad["reason"]
+        missing = fits.Header({"MJD-OBS": 59000.0})
+        lack = sky_position_angle([header(30.7), missing])
+        assert lack["wcs_from_rotator"] is False and "ROTPOSN" in lack["reason"]
+        vert = sky_position_angle([header(30.7, ROTMODE="vertical angle")])
+        assert vert["wcs_from_rotator"] is False and "ROTMODE" in vert["reason"]
+        ok = sky_position_angle([header(30.7, ROTMODE="Position Angle")])
+        assert ok["wcs_from_rotator"] is True

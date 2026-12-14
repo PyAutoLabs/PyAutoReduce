@@ -102,8 +102,10 @@ def inject_into_prepared(
             spec.inject_position[0] - spec.ra,
             spec.inject_position[1] - spec.dec,
         )
-        # Mosaic axes follow the detector frame; the recorded convention
-        # (nirc2_combine output WCS) is x ~ -RA, y ~ +Dec at final_scale.
+        # Mosaic axes follow the detector frame. This placement takes x ~ -RA,
+        # y ~ +Dec at final_scale, which holds only at sky PA 0: the mosaic
+        # WCS now carries the rotator PA (PyAutoReduce#123), and placement
+        # does not rotate yet (the north-up resampling task).
         cos_dec = np.cos(np.radians(spec.dec))
         target_mosaic = (
             target_mosaic[0] + (d_dec * 3600.0) / spec.final_scale,

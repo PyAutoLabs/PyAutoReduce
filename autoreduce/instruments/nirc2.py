@@ -54,6 +54,26 @@ def distortion_solution_for_mjd(mjd: float) -> str:
     return "yelda2010" if mjd < DISTORTION_EPOCH_BOUNDARY_MJD else "service2016"
 
 
+# Narrow-camera sky position angle. The detector +y axis points at
+#     PA = ROTPOSN - INSTANGL + NARROW_CAMERA_ROTATION_DEG
+# degrees east of north, with the offset the distortion solution of the same
+# epoch reports: 0.252 deg (Yelda et al. 2010) before the 2015-04-13
+# servicing, 0.262 deg (Service et al. 2016) on or after it. This is the
+# published convention, taken as given; it is NOT verified against
+# astrometry in this repo (no astrometric-parity check exists yet).
+NARROW_CAMERA_ROTATION_DEG = {"yelda2010": 0.252, "service2016": 0.262}
+NARROW_CAMERA_ROTATION_SOURCE = {
+    "yelda2010": "Yelda et al. 2010",
+    "service2016": "Service et al. 2016",
+}
+
+
+def narrow_camera_rotation_for_mjd(mjd: float) -> Tuple[float, str]:
+    """``(offset_deg, citation)`` of the narrow-camera PA offset at ``mjd``."""
+    epoch = distortion_solution_for_mjd(mjd)
+    return NARROW_CAMERA_ROTATION_DEG[epoch], NARROW_CAMERA_ROTATION_SOURCE[epoch]
+
+
 @dataclass(frozen=True)
 class Nirc2Detector:
     """NIRC2 detector constants shared by both cameras (one physical array)."""

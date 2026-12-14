@@ -171,9 +171,13 @@ CRs.
   only; `nirc2_native` fails loudly on `nirc2_wide`. A wide solution (or a
   documented identity-with-uncertainty fallback) is its own prompt.
 - **Subarrays**: full frames only; the distortion tables are full-frame.
-- **Absolute orientation**: the output WCS is TAN at the target with
-  detector-frame orientation; rotator-angle (ROTPOSN/INSTANGL) handling and
-  north-up resampling await the astrometric-parity numbers.
+- **Absolute orientation**: the pixels keep the detector orientation. The
+  output WCS is TAN at the target, rotated by the sky PA from ROTPOSN,
+  INSTANGL and the narrow-camera offset (PyAutoReduce#123), so the label
+  matches the pixels; without a derivable PA the products ship with no
+  celestial WCS. The PA convention is the published one and is not yet
+  checked against astrometry. North-up resampling, and placing CRVAL by
+  locating the target, await the astrometric-parity numbers.
 - **Cosmic-ray rejection at combine**: drizzle accumulates without outlier
   rejection; the 39-frame science stack dilutes CRs by the weight sum and
   the bad-pixel/masked-by-noise policy covers the cutout, but a driz_cr-

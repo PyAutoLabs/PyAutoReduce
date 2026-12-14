@@ -47,7 +47,7 @@ CONFORMANCE_TABLE = {
     "wfc3_ir": "mosaic",
     "nircam_sw": "mosaic",
     "nircam_lw": "mosaic",
-    "nirc2_narrow": "mosaic_xfail",
+    "nirc2_narrow": "mosaic_xfail",  # rotated honest WCS (known deviation 1)
     "nirc2_wide": "no_image",  # nirc2_native refuses the wide camera
     "legacy_surveys": "survey",
     "panstarrs": "survey",
@@ -139,13 +139,14 @@ def _mosaic_with_star(header, shape, east, north, rng_seed=0):
     return data
 
 
-def _package(tmp_path, adapter, spec, sci, header, noise=None):
-    """Run the pipeline's real package stage on an in-memory mosaic."""
+def _package(tmp_path, adapter, spec, sci, header, noise=None, drizzle=None):
+    """Run the pipeline's real package stage on an in-memory mosaic;
+    `drizzle` is the combine provenance (the record's ``drizzle`` block)."""
     ctx = SimpleNamespace(
         spec=spec,
         adapter=adapter,
         out_dir=tmp_path,
-        record={"drizzle": {}, "psf": {"method": "test"}},
+        record={"drizzle": dict(drizzle or {}), "psf": {"method": "test"}},
         exposures=[],
     )
     if noise is None:
@@ -338,11 +339,20 @@ def test_jwst_mosaic_products_conform(tmp_path, monkeypatch, key):
 # --------------------------------------------------------------------------
 
 
-def _nirc2_frames(tmp_path, rotation_deg, east, north, scale):
+# The post-2015 narrow-camera PA offset (Service et al. 2016); the frames
+# below are at MJD 59000 (2020).
+_NIRC2_PA_OFFSET_DEG = 0.262
+_NIRC2_INSTANGL = 0.7
+
+
+def _nirc2_frames(tmp_path, rotation_deg, east, north, scale, rotator="consistent"):
     """
     Two undithered prepared frames with the target off the frame centre, at
-    detector (x, y) = (25, 37), and a star `east`/`north` arcsec away, the detector's +y axis at
-    `rotation_deg` east of north (0 = north up, east left).
+    detector (x, y) = (25, 37), and a star `east`/`north` arcsec away, the
+    detector's +y axis at `rotation_deg` east of north (0 = north up, east
+    left). `rotator`: "consistent" writes ROTPOSN/INSTANGL/ROTMODE giving
+    that PA; "missing" writes none; "disagree" turns the second frame's
+    ROTPOSN by 1 degree.
     """
     shape = (64, 64)
     dist = []
@@ -370,21 +380,33 @@ def _nirc2_frames(tmp_path, rotation_deg, east, north, scale):
         header["SKYLEV"] = 1000.0
         header["DISTX"] = str(dist[0])
         header["DISTY"] = str(dist[1])
+        if rotator in ("consistent", "disagree"):
+            # PA = ROTPOSN - INSTANGL + offset (instruments/nirc2.py).
+            rotposn = rotation_deg + _NIRC2_INSTANGL - _NIRC2_PA_OFFSET_DEG
+            if rotator == "disagree" and i == 1:
+                rotposn += 1.0
+            header["ROTPOSN"] = rotposn
+            header["INSTANGL"] = _NIRC2_INSTANGL
+            header["ROTMODE"] = "position angle"
         path = tmp_path / f"f{i}.fits"
         fits.PrimaryHDU(data.astype(np.float32), header=header).writeto(path)
         paths.append(path)
     return paths
 
 
-_NIRC2_XFAIL = (
-    "known deviation (fits_contract.md): nirc2_native writes a north-up WCS "
-    "label over detector-frame pixels (rotator angle not applied) and puts "
-    "CRVAL = target at the grid centre by assumption, not by locating the "
-    "target (keck_ao.md open items)"
+_NIRC2_XFAIL_ROTATED = (
+    "known deviation 1 (fits_contract.md): nirc2_native keeps detector-frame "
+    "pixels and writes an honest WCS rotated by the rotator PA, so a rotated "
+    "frame is not north-up (resampling north-up is a later task)"
+)
+_NIRC2_XFAIL_CRVAL = (
+    "known deviation 1 (fits_contract.md): nirc2_native puts CRVAL = target "
+    "at the grid centre by assumption, not by locating the target, so the "
+    "target's light is not where the WCS puts the target"
 )
 
 
-def _nirc2_mosaic(tmp_path, rotation_deg):
+def _nirc2_mosaic(tmp_path, rotation_deg, rotator="consistent"):
     pytest.importorskip("drizzle")
     from autoreduce.drizzle import nirc2_combine
 
@@ -396,29 +418,103 @@ def _nirc2_mosaic(tmp_path, rotation_deg):
         psf_shape=(11, 11), psf_full_shape=(21, 21),
     )
     east, north = 0.10, 0.12
-    paths = _nirc2_frames(tmp_path, rotation_deg, east, north, scale)
+    paths = _nirc2_frames(tmp_path, rotation_deg, east, north, scale, rotator=rotator)
     work = tmp_path / "work"
     work.mkdir()
-    sci_path, _, _ = nirc2_combine.combine(paths, spec, adapter, work)
+    sci_path, _, prov = nirc2_combine.combine(paths, spec, adapter, work)
 
     out = tmp_path / "out"
     out.mkdir()
     sci = fits.getdata(sci_path).astype(float)
-    record = _package(out, adapter, spec, sci, fits.getheader(sci_path))
-    return out, record, east, north, scale
+    record = _package(
+        out, adapter, spec, sci, fits.getheader(sci_path), drizzle=prov
+    )
+    return SimpleNamespace(
+        out=out, record=record, prov=prov, sci_path=sci_path,
+        east=east, north=north, scale=scale,
+    )
 
 
 @pytest.mark.parametrize("rotation_deg", [0.0, 30.0], ids=["detector_north_up", "detector_rotated"])
-def test_nirc2_mosaic_records_its_current_caveat(tmp_path, rotation_deg):
+def test_nirc2_wcs_label_matches_the_rotator(tmp_path, rotation_deg):
     """
-    Today's NIRC2 mosaic (fits_contract.md known deviation): the header claims
-    north-up and the record says the pixels do not follow it, whatever the
-    rotator did. Update this test when phase 6 fixes the mosaic.
+    The honest label (PyAutoReduce#123): the products' celestial matrix
+    carries the injected rotator PA, the record says the label came from the
+    rotator and names its source.
     """
-    out, record, _e, _n, _s = _nirc2_mosaic(tmp_path, rotation_deg)
-    _assert_header_contract(out / "data.fits")
-    assert record["sky_frame"]["pixels_follow_wcs"] is False
-    assert record["sky_frame"]["conforms"] is False
+    m = _nirc2_mosaic(tmp_path, rotation_deg)
+    assert m.prov["wcs_from_rotator"] is True
+    assert m.prov["sky_pa_deg"] == pytest.approx(rotation_deg, abs=1e-6)
+    for name in ("data.fits", "noise_map.fits", "weight.fits"):
+        header = fits.getheader(m.out / name)
+        facts = frame_facts.frame_facts_from(header)
+        pa_error = (facts["y_axis_pa_deg"] - rotation_deg + 180.0) % 360.0 - 180.0
+        assert pa_error == pytest.approx(0.0, abs=1e-6)
+        assert facts["cd1_1_negative"] is True  # east-left parity kept
+        assert frame_facts.PYROWS_KEY not in header
+    frame = m.record["sky_frame"]
+    assert frame["wcs_from_rotator"] is True
+    assert frame["pixels_follow_wcs"] is True
+    assert frame["hdus_agree"] is True
+    assert "ROTPOSN-INSTANGL+0.262 (Service et al. 2016)" == frame["pa_source"]
+    assert "not verified against astrometry" in frame["caveat"]
+    assert "orientation='native'" in frame["caveat"]
+    if rotation_deg == 0.0:
+        assert frame["orientation"] == frame_facts.ORIENTATION_NORTH_UP
+    else:
+        # Rotated beyond PyAutoArray's 1e-6 relative tolerance (the same
+        # frame_facts.ROTATION_TOLERANCE): orientation="wcs" refuses it.
+        assert frame["orientation"] == frame_facts.ORIENTATION_ROTATED
+        assert frame["conforms"] is False
+
+
+@pytest.mark.parametrize("rotation_deg", [0.0, 30.0, -50.0])
+def test_nirc2_cd_convention_recovers_the_sky_offset(tmp_path, rotation_deg):
+    """
+    The CD formula checked against the light, not trusted: the measured pixel
+    offset from the target to the star, mapped through the mosaic's CD
+    matrix, is the injected sky offset (east, north). CRVAL is not used (it is
+    at the grid centre by assumption), only the linear part.
+    """
+    m = _nirc2_mosaic(tmp_path, rotation_deg)
+    header = fits.getheader(m.sci_path)
+    data = fits.getdata(m.sci_path).astype(float)
+    cd = frame_facts.celestial_matrix_from(header) * 3600.0  # arcsec / pixel
+    # The star (twice the target's flux) is the brightest source.
+    sy, sx = np.unravel_index(np.nanargmax(data), data.shape)
+    sx, sy = _centroid(data, sx, sy, half=4)
+    expected_pix = np.linalg.solve(cd, [m.east, m.north])
+    tx, ty = _centroid(data, sx - expected_pix[0], sy - expected_pix[1], half=4)
+    east, north = cd @ np.array([sx - tx, sy - ty])
+    assert east == pytest.approx(m.east, abs=0.003)
+    assert north == pytest.approx(m.north, abs=0.003)
+
+
+@pytest.mark.parametrize("rotator", ["missing", "disagree"])
+def test_nirc2_without_a_rotator_pa_ships_no_wcs(tmp_path, rotator):
+    """
+    Fallback (PyAutoReduce#123): with no derivable PA the internal mosaic keeps
+    its placeholder WCS, but the delivered products carry no celestial WCS
+    (so an orientation-resolving load refuses them) and the record says why.
+    """
+    m = _nirc2_mosaic(tmp_path, 30.0, rotator=rotator)
+    assert m.prov["wcs_from_rotator"] is False
+    assert m.prov["sky_pa_deg"] is None
+    assert m.prov["wcs_fallback_reason"]
+    for name in ("data.fits", "noise_map.fits", "weight.fits"):
+        header = fits.getheader(m.out / name)
+        assert frame_facts.celestial_matrix_from(header) is None
+        assert not any(k.startswith(("CTYPE", "CRVAL", "CD1_", "PC1_")) for k in header)
+        assert frame_facts.PYROWS_KEY not in header
+    frame = m.record["sky_frame"]
+    assert frame["orientation"] == frame_facts.ORIENTATION_NO_WCS
+    assert frame["wcs_from_rotator"] is False
+    assert frame["pixels_follow_wcs"] is False
+    assert frame["conforms"] is False
+    assert frame["no_wcs_reason"] == m.prov["wcs_fallback_reason"]
+    assert ("lacks ROTPOSN" if rotator == "missing" else "disagree") in frame["no_wcs_reason"]
+    # The pixels are today's: the delivered data are the mosaic cutout.
+    assert fits.getdata(m.out / "data.fits").shape == (41, 41)
 
 
 @pytest.mark.parametrize(
@@ -426,11 +522,11 @@ def test_nirc2_mosaic_records_its_current_caveat(tmp_path, rotation_deg):
     [
         pytest.param(
             0.0, id="detector_north_up",
-            marks=pytest.mark.xfail(strict=True, reason=_NIRC2_XFAIL),
+            marks=pytest.mark.xfail(strict=True, reason=_NIRC2_XFAIL_CRVAL),
         ),
         pytest.param(
             30.0, id="detector_rotated",
-            marks=pytest.mark.xfail(strict=True, reason=_NIRC2_XFAIL),
+            marks=pytest.mark.xfail(strict=True, reason=_NIRC2_XFAIL_ROTATED),
         ),
     ],
 )
@@ -439,13 +535,13 @@ def test_nirc2_mosaic_products(tmp_path, rotation_deg):
     The final contract only (PyAutoReduce#111, Astra finding 14): pixels that
     follow the north-up header and the known sky offset recovered. Fails
     today; a real fix shows as an unexpected pass, which strict xfail turns
-    into a failure asking for the marker (and the caveat test) to go.
+    into a failure asking for the marker to go.
     """
-    out, record, east, north, scale = _nirc2_mosaic(tmp_path, rotation_deg)
-    _assert_header_contract(out / "data.fits")
-    assert record["sky_frame"]["pixels_follow_wcs"] is True
-    assert record["sky_frame"]["conforms"] is True
-    _assert_known_answer(out / "data.fits", east, north, scale, tol=0.1)
+    m = _nirc2_mosaic(tmp_path, rotation_deg)
+    _assert_header_contract(m.out / "data.fits")
+    assert m.record["sky_frame"]["pixels_follow_wcs"] is True
+    assert m.record["sky_frame"]["conforms"] is True
+    _assert_known_answer(m.out / "data.fits", m.east, m.north, m.scale, tol=0.1)
 
 
 # --------------------------------------------------------------------------

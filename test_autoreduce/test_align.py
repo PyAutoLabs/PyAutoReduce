@@ -118,8 +118,20 @@ class TestNoStackRejection:
         assert not (kw["driz_cr"] or kw["median"] or kw["blot"])
         # The default resetbits clears flags an earlier drizzle left behind.
         assert "resetbits" not in kw
-        default = TargetSpec(name="t", ra=RA, dec=DEC, instrument="wfc3_ir")
-        assert drizzle_kwargs_for(default, IR, 4)["driz_cr"] is True
+        asked = TargetSpec(name="t", ra=RA, dec=DEC, instrument="wfc3_ir", cr_method="driz_cr")
+        assert drizzle_kwargs_for(asked, IR, 4)["driz_cr"] is True
+
+    @pytest.mark.parametrize("key, method", [
+        ("wfc3_ir", "none"), ("acs_wfc", "driz_cr"), ("wfc3_uvis", "driz_cr"), ("nircam_lw", "driz_cr"),
+    ])
+    def test_instrument_default(self, key, method):
+        adapter = instruments.get(key)
+        spec = TargetSpec(name="t", ra=RA, dec=DEC, instrument=key)
+        resolved, source = spec.resolve_cr_method(adapter)
+        assert (resolved.cr_method, source) == (method, "adapter")
+        assert resolved.resolve_cr_method(adapter)[1] == "user"
+        if key != "nircam_lw":
+            assert drizzle_kwargs_for(spec, adapter, 4)["driz_cr"] is (method == "driz_cr")
 
     def test_refused_without_up_the_ramp_rejection(self, tmp_path):
         from autoreduce.pipeline import reduce_target

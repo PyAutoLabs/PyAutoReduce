@@ -44,8 +44,8 @@ Two things blur a drizzled F160W star that are not the resampling itself.
   independent of the shifts: star positions fitted with the STScI library PSF
   scatter between exposures by 0.120 px before and 0.020 px after (26 stars).
 - **Stack rejection.** `driz_cr` clips the undersampled cores of bright stars.
-  `cr_method="none"` (WFC3/IR only) switches it off and relies on calwf3's
-  up-the-ramp rejection.
+  `cr_method="none"` (WFC3/IR only, and its default since 2026-12-16)
+  switches it off and relies on calwf3's up-the-ramp rejection.
 
 Core residual of drizzled point sources against the library PSF, the same
 stars before and after (three SLACS fields, median):
@@ -60,16 +60,15 @@ On the exposures themselves it is about 0.8%, so the rest is the resampling.
 Switching the rejection off has a cost: one to three small artefacts per 18"
 cutout that `driz_cr` would have removed (8 to 16 sigma, 5.6" or more from the
 lens on these fields). `driz_cr` in turn clipped a quarter of the peak of a
-bright star 8" from slacs1430+4105. Neither touches the lens cores here. The
-default is still `driz_cr`.
+bright star 8" from slacs1430+4105. Neither touches the lens cores here.
+`cr_method="driz_cr"` brings the stack rejection back.
 
 ### Exposure-level product on F160W (PyAutoReduce#138)
 
 `frame_products=True` writes each exposure as a fitting-ready cutout: data in
 e-/s with its measured sky removed, the ERR noise map, the DQ mask, the library
 PSF at native and 4x sampling, and the frame's Jacobian and roll. DQ bits 512
-(IR blobs) and 16 (hot pixels) do not mask a pixel, as in the drizzle. Set
-`cr_method="none"` as well if a bright star's core matters.
+(IR blobs) and 16 (hot pixels) do not mask a pixel, as in the drizzle.
 
 It reproduces the exposure set of the `reduce_hst_f160w` project on all 12
 SLACS exposures: data to 4e-6 e-/s after the sky difference (the library's sky

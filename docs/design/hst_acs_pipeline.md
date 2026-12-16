@@ -186,7 +186,7 @@ open on #91; the measurement is in the reduce_hst_f814w project
 (`results/tables/t3_bits.json`, `t3_stripes.json`).
 
 **Cosmic-ray rejection — `TargetSpec.cr_method` (issue #61).** The default
-stays the STScI flow above: `driz_cr` against the blotted-median stack. On
+on the CCDs stays the STScI flow above (WFC3/IR uses none, see `wfc3.md`): `driz_cr` against the blotted-median stack. On
 steep gradients (deflector cores, PSF stars) that median reference reads
 systematically low — sub-pixel dither shifts smear the peak — so driz_cr can
 flag genuine core flux as cosmic rays; #61 measured ~37% deflector-core flux

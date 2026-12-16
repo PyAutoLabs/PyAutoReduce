@@ -174,6 +174,14 @@ def settings_rows(record: Dict) -> Tuple[List[Tuple], List[Tuple]]:
             else:
                 shown_default = "epsf"
                 is_default = value in (None, "epsf")
+        elif name == "cr_method":
+            # Per-instrument default since 2026-12-16; a record without
+            # cr_method_source predates it, when "driz_cr" was the default.
+            shown_default = "driz_cr"
+            is_default = value in (None, "driz_cr")
+            if "cr_method_source" in record:
+                shown_default = getattr(adapter, "default_cr_method", "driz_cr")
+                is_default = record["cr_method_source"] == "adapter" or value is None
         else:
             is_default = _norm(value) == _norm(default)
         row = (name, _fmt(value), _fmt(shown_default), SETTING_NOTES.get(name, ""))
@@ -906,7 +914,7 @@ def build_markdown(record: Dict, folder: Path) -> str:
 
 
 _KNOWN_BLOCKS = {
-    "written_at", "software", "target", "instrument", "final_scale_source", "psf_backend_source", "acquire", "align", "drizzle", "centring",
+    "written_at", "software", "target", "instrument", "final_scale_source", "psf_backend_source", "cr_method_source", "acquire", "align", "drizzle", "centring",
     "noise", "psf", "validation", "bad_pixel_policy", "package", "sky_frame", "frames", "calibration", "report",
 }
 

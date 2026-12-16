@@ -17,6 +17,8 @@ drizzle, not a wrong PSF (its `results_summary.md` has the details).
 
 - **Stars:** core residuals of 3.6-5.0% of the peak on every drizzle from 0.065" to 0.13", against 0.8% on the
   raw exposures. Fixing registration and cosmic-ray clipping only brings drizzled stars to 1.6%.
+  With the same two fixes in the library (PyAutoReduce#137) they are at 2.3% (0.13") and 3.6% (0.065"), and the
+  failed verdict was kept on 2026-12-16.
 - **Lensing:** every drizzle leaves a pixel-scale checkerboard in the 1430 lens core (0.65-1.4% of peak,
   2.9-5.1 sigma).
 

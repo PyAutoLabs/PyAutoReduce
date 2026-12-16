@@ -55,23 +55,37 @@ def distortion_solution_for_mjd(mjd: float) -> str:
 
 
 # Narrow-camera sky position angle. The detector +y axis points at
-#     PA = ROTPOSN - INSTANGL + NARROW_CAMERA_ROTATION_DEG
-# degrees east of north, with the offset the distortion solution of the same
-# epoch reports: 0.252 deg (Yelda et al. 2010) before the 2015-04-13
-# servicing, 0.262 deg (Service et al. 2016) on or after it. This is the
-# published convention, taken as given; it is NOT verified against
-# astrometry in this repo (no astrometric-parity check exists yet).
+#     PA = ROTPOSN - INSTANGL - offset
+# degrees east of north. The offset is SUBTRACTED: it is the one the distortion
+# solution of the same epoch reports, 0.252 deg (Yelda et al. 2010) before the
+# 2015-04-13 servicing and 0.262 deg (Service et al. 2016) on or after it.
+# M92 data from 2019 to 2022 are turned by a further 0.118 deg
+# (arXiv:2512.05191, appendix A). When that began, between 2015 and 2019, is
+# not known, and the paper could not rule out that it comes from the pyramid
+# wavefront sensor. Checked against Gaia DR3 on eight KOA cluster frames from 2005,
+# 2019 and 2021 (PyAutoReduce#145).
 NARROW_CAMERA_ROTATION_DEG = {"yelda2010": 0.252, "service2016": 0.262}
 NARROW_CAMERA_ROTATION_SOURCE = {
     "yelda2010": "Yelda et al. 2010",
     "service2016": "Service et al. 2016",
 }
+FURTHER_ROTATION_DEG = 0.118
+FURTHER_ROTATION_MJD = 58484.0  # 2019-01-01, the first year it was measured
 
 
 def narrow_camera_rotation_for_mjd(mjd: float) -> Tuple[float, str]:
-    """``(offset_deg, citation)`` of the narrow-camera PA offset at ``mjd``."""
+    """
+    ``(offset_deg, citation)`` of the narrow-camera PA offset at ``mjd``, to
+    subtract from ``ROTPOSN - INSTANGL``.
+    """
     epoch = distortion_solution_for_mjd(mjd)
-    return NARROW_CAMERA_ROTATION_DEG[epoch], NARROW_CAMERA_ROTATION_SOURCE[epoch]
+    offset, source = NARROW_CAMERA_ROTATION_DEG[epoch], NARROW_CAMERA_ROTATION_SOURCE[epoch]
+    if epoch == "yelda2010":
+        return offset, source
+    further = f"{FURTHER_ROTATION_DEG:.3f} deg of arXiv:2512.05191"
+    if mjd >= FURTHER_ROTATION_MJD:
+        return round(offset + FURTHER_ROTATION_DEG, 6), f"{source}, plus the further {further}"
+    return offset, f"{source}; uncertain, the further {further} may already apply"
 
 
 @dataclass(frozen=True)

@@ -44,8 +44,7 @@ def sky_position_angle(headers) -> Dict:
     """
     The sky position angle of the detector +y axis, degrees east of north,
     from the prepared frames' rotator keywords:
-    ``PA = ROTPOSN - INSTANGL + narrow-camera offset`` (instruments/nirc2.py;
-    the published convention, not verified against astrometry here).
+    ``PA = ROTPOSN - INSTANGL - narrow-camera offset`` (instruments/nirc2.py).
 
     Returns ``{"wcs_from_rotator", "sky_pa_deg", "pa_source", "reason"}``.
     ``wcs_from_rotator`` is False, with ``sky_pa_deg`` None and a ``reason``,
@@ -77,8 +76,8 @@ def sky_position_angle(headers) -> Dict:
                     f"{ROTMODE_POSITION_ANGLE!r}: the sky turns on the detector"
                 )
         offset, citation = narrow_camera_rotation_for_mjd(float(header["MJD-OBS"]))
-        pas.append(float(header["ROTPOSN"]) - float(header["INSTANGL"]) + offset)
-        sources.add(f"ROTPOSN-INSTANGL+{offset:.3f} ({citation})")
+        pas.append(float(header["ROTPOSN"]) - float(header["INSTANGL"]) - offset)
+        sources.add(f"ROTPOSN-INSTANGL-{offset:.3f} ({citation})")
     if not pas:
         return fallback("no frames")
     ref = pas[0]

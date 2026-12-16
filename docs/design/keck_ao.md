@@ -175,9 +175,10 @@ CRs.
   output WCS is TAN at the target, rotated by the sky PA from ROTPOSN,
   INSTANGL and the narrow-camera offset (PyAutoReduce#123), so the label
   matches the pixels; without a derivable PA the products ship with no
-  celestial WCS. The PA convention is the published one and is not yet
-  checked against astrometry. North-up resampling, and placing CRVAL by
-  locating the target, await the astrometric-parity numbers.
+  celestial WCS. The PA and the parity agree with Gaia DR3 to 0.1 deg on eight
+  cluster frames (PyAutoReduce#145). Still open: north-up resampling, and
+  placing CRVAL by locating the target. The header pointing of those frames
+  was off by 2" to 9", so it cannot give CRVAL.
 - **Cosmic-ray rejection at combine**: drizzle accumulates without outlier
   rejection; the 39-frame science stack dilutes CRs by the weight sum and
   the bad-pixel/masked-by-noise policy covers the cutout, but a driz_cr-

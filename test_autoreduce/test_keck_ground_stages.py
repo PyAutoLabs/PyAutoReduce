@@ -220,9 +220,33 @@ class TestRotatorKeywords:
         from autoreduce.instruments.nirc2 import narrow_camera_rotation_for_mjd
 
         before = narrow_camera_rotation_for_mjd(DISTORTION_EPOCH_BOUNDARY_MJD - 1.0)
-        after = narrow_camera_rotation_for_mjd(DISTORTION_EPOCH_BOUNDARY_MJD)
         assert before == (0.252, "Yelda et al. 2010")
-        assert after == (0.262, "Service et al. 2016")
+        # 2015-2018: nobody knows whether the further turn had begun.
+        for mjd in (DISTORTION_EPOCH_BOUNDARY_MJD, 58483.9):
+            offset, source = narrow_camera_rotation_for_mjd(mjd)
+            assert offset == 0.262 and source.startswith("Service et al. 2016; uncertain")
+        offset, source = narrow_camera_rotation_for_mjd(58484.0)  # 2019-01-01
+        assert offset == pytest.approx(0.380) and "uncertain" not in source
+
+    @pytest.mark.parametrize("mjd, rotator, measured", [
+        (53433.6, 0.0, -0.256),  # M5, 2005
+        (58624.6, 0.0, -0.372),  # M92, 2019
+        (58625.6, 0.0, -0.377),
+        (59531.2, 90.0, 89.567),  # M15, 2021
+        (59531.2, 90.0, 89.523),
+        (59531.3, 45.0, 44.654),
+        (59531.3, 45.0, 44.599),
+        (59531.3, 45.0, 44.638),
+    ])
+    def test_sky_position_angle_matches_gaia(self, mjd, rotator, measured):
+        """The PA of +y solved against Gaia DR3 on KOA cluster frames (PyAutoReduce#145)."""
+        from astropy.io import fits
+
+        from autoreduce.drizzle.nirc2_combine import sky_position_angle
+
+        h = fits.Header({"MJD-OBS": mjd, "ROTPOSN": rotator + 0.7, "INSTANGL": 0.7})
+        error = (sky_position_angle([h])["sky_pa_deg"] - measured + 180.0) % 360.0 - 180.0
+        assert abs(error) < 0.12
 
     def test_sky_position_angle_from_headers(self):
         from astropy.io import fits
@@ -240,13 +264,13 @@ class TestRotatorKeywords:
 
         got = sky_position_angle([header(30.7), header(30.705)])
         assert got["wcs_from_rotator"] is True
-        assert got["sky_pa_deg"] == pytest.approx(30.2645, abs=1e-9)
+        assert got["sky_pa_deg"] == pytest.approx(29.6225, abs=1e-9)
         assert "Service et al. 2016" in got["pa_source"]
         # Pre-2015 offset.
         early = sky_position_angle([header(30.7, mjd=56000.0)])
-        assert early["sky_pa_deg"] == pytest.approx(30.252)
+        assert early["sky_pa_deg"] == pytest.approx(29.748)
         # Wrap-around agreement: 359.999 and 0.001 are 0.002 deg apart.
-        wrap = sky_position_angle([header(0.7 - 0.263), header(0.7 - 0.261)])
+        wrap = sky_position_angle([header(0.7 + 0.379), header(0.7 + 0.381)])
         assert wrap["wcs_from_rotator"] is True
         assert wrap["sky_pa_deg"] == pytest.approx(0.0, abs=1e-9)
         # Disagreeing, missing and non-PA-mode frames fall back with a reason.

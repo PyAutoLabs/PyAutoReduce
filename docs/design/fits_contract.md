@@ -85,10 +85,13 @@ they are on disk.
    to the pixels. Since PyAutoReduce#123 the WCS label is honest about this.
    Its CD matrix is `s * [[-cos PA, sin PA], [sin PA, cos PA]]`, where PA is
    the sky position angle of the detector +y axis, east of north:
-   `PA = ROTPOSN - INSTANGL + offset`, with the narrow-camera offset 0.252 deg
-   before 2015-04-13 (Yelda et al. 2010) and 0.262 deg after it (Service et al.
-   2016). This is the published convention. It is not yet verified against
-   astrometry in this repo. CRVAL = target is still put at the grid centre by
+   `PA = ROTPOSN - INSTANGL - offset`. The narrow-camera offset is 0.252 deg
+   before 2015-04-13 (Yelda et al. 2010), 0.262 deg after it (Service et al.
+   2016), and 0.380 deg from 2019 on, which adds the further 0.118 deg of
+   arXiv:2512.05191. When that turn began is not known, so `pa_source` calls
+   data from 2015-04-13 to the end of 2018 uncertain. Eight cluster frames from
+   2005, 2019 and 2021, solved against Gaia DR3, agree to 0.1 deg
+   (PyAutoReduce#145; before it the offset was added, not subtracted). CRVAL = target is still put at the grid centre by
    assumption rather than by locating the target (`keck_ao.md`, open items).
 
    Real NIRC2 products always carry a small rotation (at least the camera
@@ -102,7 +105,7 @@ they are on disk.
    caveat. `pixels_follow_wcs` is true when the label came from the rotator;
    `conforms` stays false unless the label is genuinely north-up. The real fix
    is to resample north-up using the rotator angle, which changes output
-   pixels; it needs the astrometric-parity numbers first. The conformance test
+   pixels. The conformance test
    keeps both NIRC2 known-answer cases `xfail(strict=True)`: the rotated case
    is not north-up, and the unrotated case fails on the CRVAL assumption.
 2. **SDSS survey cutouts are not north-up.** The fetcher cuts the SDSS frame

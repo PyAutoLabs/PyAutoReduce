@@ -62,8 +62,8 @@ ROTATOR_LABEL_BACKENDS = ("nirc2_native",)
 
 _ROTATOR_LABEL_CAVEAT = (
     "the pixels keep the detector orientation and the WCS is rotated to "
-    "match, built from the header rotator keywords (PA source recorded; not "
-    "verified against astrometry); CRVAL is placed at the grid centre by "
+    "match, built from the header rotator keywords (PA source recorded; "
+    "checked against Gaia to about 0.1 deg); CRVAL is placed at the grid centre by "
     "assumption, not by locating the target; the products are rotated, so "
     "load them with orientation='native' (fits_contract.md, known deviations)"
 )

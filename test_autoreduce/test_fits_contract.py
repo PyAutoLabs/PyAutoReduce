@@ -339,9 +339,9 @@ def test_jwst_mosaic_products_conform(tmp_path, monkeypatch, key):
 # --------------------------------------------------------------------------
 
 
-# The post-2015 narrow-camera PA offset (Service et al. 2016); the frames
-# below are at MJD 59000 (2020).
-_NIRC2_PA_OFFSET_DEG = 0.262
+# The narrow-camera PA offset from 2019 on, 0.262 + 0.118 (instruments/nirc2.py);
+# the frames below are at MJD 59000 (2020).
+_NIRC2_PA_OFFSET_DEG = 0.380
 _NIRC2_INSTANGL = 0.7
 
 
@@ -381,8 +381,8 @@ def _nirc2_frames(tmp_path, rotation_deg, east, north, scale, rotator="consisten
         header["DISTX"] = str(dist[0])
         header["DISTY"] = str(dist[1])
         if rotator in ("consistent", "disagree"):
-            # PA = ROTPOSN - INSTANGL + offset (instruments/nirc2.py).
-            rotposn = rotation_deg + _NIRC2_INSTANGL - _NIRC2_PA_OFFSET_DEG
+            # PA = ROTPOSN - INSTANGL - offset (instruments/nirc2.py).
+            rotposn = rotation_deg + _NIRC2_INSTANGL + _NIRC2_PA_OFFSET_DEG
             if rotator == "disagree" and i == 1:
                 rotposn += 1.0
             header["ROTPOSN"] = rotposn
@@ -456,8 +456,7 @@ def test_nirc2_wcs_label_matches_the_rotator(tmp_path, rotation_deg):
     assert frame["wcs_from_rotator"] is True
     assert frame["pixels_follow_wcs"] is True
     assert frame["hdus_agree"] is True
-    assert "ROTPOSN-INSTANGL+0.262 (Service et al. 2016)" == frame["pa_source"]
-    assert "not verified against astrometry" in frame["caveat"]
+    assert frame["pa_source"].startswith("ROTPOSN-INSTANGL-0.380 (Service et al. 2016, plus")
     assert "orientation='native'" in frame["caveat"]
     if rotation_deg == 0.0:
         assert frame["orientation"] == frame_facts.ORIENTATION_NORTH_UP

@@ -780,7 +780,8 @@ Design decisions:
   set leaves no orphan chip directories.
 
 - **Per-frame PSF, library route (PyAutoReduce#138)** — with
-  `psf_backend="stdpsf"` (the HST default) each chip's PSF is the STScI library
+  `psf_backend="stdpsf"` (the HST default; not with `psf_from_frames=True`)
+  each chip's PSF is the STScI library
   model at the target, the one the mosaic PSF was drizzled from (the fitted
   focus on ACS), plus a 4x-oversampled copy. See `fits_contract.md`, "Frame
   products". It replaces the native ePSF below for that route, which left core

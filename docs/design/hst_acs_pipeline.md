@@ -752,13 +752,14 @@ Design decisions:
   carries a `registration` block: the astrometric solution behind its WCS
   (`wcsname`/`wcstype` + `RMS_RA`/`RMS_DEC`/`NMATCHES`, which state the
   group's *absolute* catalog alignment — for slacs0008, `FIT_REL_GSC242` at
-  ~44 mas), and the *measured relative* residual against the reference frame
-  (resample through both shipped WCS, phase-correlate; whitened correlation
-  is the CR-hole-robust estimator). Measured on slacs0008: relative
-  registration ≲ 0.1 native px, with the measurement itself limited to
-  ~0.1–0.3 px where CR-masked pixels bite the source (three estimators —
-  whitened, plain correlation, masked centroid — disagree at exactly that
-  level). **Modeling stance:** the shifts ship as *information, not
+  ~44 mas), and the *measured relative* residual against the reference frame.
+  Since PyAutoReduce#136 it comes from the compact sources the two whole
+  exposures share, matched through the full distortion model
+  (`align/source_match.py`). On three SLACS lenses each, F814W exposures agree
+  to 0.11 native px or better and F160W to 0.29, with errors of about 0.03.
+  The earlier method, phase correlation of the target cutouts, locked onto
+  structure fixed to the detector and could return the dither (up to 8 px,
+  flagged reliable). **Modeling stance:** the shifts ship as *information, not
   policy* — the default is treating them as known (residuals sit below the
   scales standard modeling constrains); precision applications free
   per-frame `(dy, dx)` nuisance parameters with Gaussian priors of the

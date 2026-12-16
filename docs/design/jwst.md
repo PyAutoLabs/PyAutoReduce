@@ -97,12 +97,12 @@ minus the product suffix (JWST files carry no ROOTNAME; the HST-era
 **schema v2** — `data_units` derived (loud on heterogeneous inputs),
 `sky_subtracted`/`sky_keyword` generalise MDRIZSKY, and `source` records
 the input family (`_crf` vs `_cal` fallback); (d) **registration residuals
-carry a reliability flag** — JWST dithers routinely put the target near
-detector edges, and a correlation between mostly-masked cutouts locks onto
-mask geometry (~200 px "residuals" on the COSMOS-Web validation), so the
-reference is the best-covered frame, pairs with >20% masked pixels are
-flagged unreliable, and the headline `max_registration_residual_px` is an
-honest `null` when no clean pair exists.
+carry a reliability flag** — the reference is the best-covered frame, a pair
+with too few common compact sources is flagged unreliable, and the headline
+`max_registration_residual_px` is an honest `null` when no pair is measured.
+(Until PyAutoReduce#136 the residuals were phase correlations of the cutouts,
+which locked onto mask geometry here: ~200 px "residuals" on the COSMOS-Web
+validation. The matched-source version has not been run on JWST data.)
 
 ### Should — what the literature and instrument design say
 

@@ -523,8 +523,17 @@ def _paint_blob(hdul, chip, ra, dec, sigma=3.0, amp=200.0, offset_px=(0.0, 0.0))
     sci += amp * np.exp(-(((yy - y) ** 2 + (xx - x) ** 2) / (2.0 * sigma**2)))
 
 
+# Field stars (east, north) in arcsec, on the 10" synthetic chip.
+_FIELD_STARS = (
+    (-3.6, -3.4), (-3.1, 2.9), (-1.9, -2.6), (-1.2, 3.5), (0.3, -3.7),
+    (0.9, 2.8), (2.0, -2.9), (2.7, 3.3), (3.5, -1.2), (3.4, 1.1),
+)
+
+
 class TestRegistration:
-    def _dithered_pair(self, tmp_path, offset_px=(0.0, 0.0)):
+    def _dithered_pair(
+        self, tmp_path, offset_px=(0.0, 0.0), n_stars=10, detector_pattern=False
+    ):
         """Two 1-chip exposures of the same sky blob; the second is dithered
         by (3, 2) whole pixels, which its WCS records exactly. offset_px
         additionally shifts the second frame's *data* relative to what its
@@ -534,20 +543,13 @@ class TestRegistration:
             ("j8aaaaaaq_flc.fits", (0.0, 0.0), (0.0, 0.0)),
             ("j8bbbbbbq_flc.fits", (3.0, 2.0), offset_px),
         ):
-            # sci == MDRIZSKY: zero background after sky subtraction, like a
-            # real sky-subtracted frame; the noise floor is REQUIRED — phase
-            # correlation whitens the spectrum, and a noise-free synthetic
-            # image turns the empty high frequencies into ringing sidelobes
-            # no real frame has.
             hdul = _frame_hdul(nchips=1, sci_value=40.0)
             hdul[0].header["ROOTNAME"] = name.split("_")[0]
             hdr = hdul["SCI", 1].header
             hdr["CRPIX1"] += crpix_shift[1]
             hdr["CRPIX2"] += crpix_shift[0]
-            # A constellation, not one smooth blob: phase correlation needs
-            # coherent power across many Fourier modes, which real lens
-            # cutouts (galaxy + arcs + neighbours) have and a single
-            # Gaussian does not.
+            # The target's structure, and field stars outside its cutout: the
+            # registration comes from sources over the whole exposure.
             arcsec = 1.0 / 3600.0
             for dra, ddec, sigma, amp in (
                 (0.0, 0.0, 3.0, 300.0),
@@ -565,10 +567,18 @@ class TestRegistration:
                     amp=amp,
                     offset_px=off,
                 )
-            # Independent noise per frame — a shared field would itself
-            # correlate and drag the measurement to the dither offset.
+            for dra, ddec in _FIELD_STARS[:n_stars]:
+                _paint_blob(
+                    hdul, 1, RA + dra * arcsec, DEC + ddec * arcsec,
+                    sigma=1.0, amp=800.0, offset_px=off,
+                )
             rng = np.random.default_rng(len(paths))
             hdul["SCI", 1].data += rng.normal(0.0, 2.0, hdul["SCI", 1].data.shape)
+            if detector_pattern:
+                # The same bad-pixel structure at the same detector pixels in
+                # both exposures, as flat-field residuals and hot pixels are.
+                fixed = np.random.default_rng(99).random(hdul["SCI", 1].data.shape)
+                hdul["SCI", 1].data += np.where(fixed > 0.98, 40.0, 0.0)
             path = tmp_path / name
             hdul.writeto(path)
             paths.append(path)
@@ -586,20 +596,37 @@ class TestRegistration:
 
     def test_misregistered_frame_residual_is_recovered(self, no_cr, tmp_path):
         # Second frame's data sits 2 px off in y from what its WCS claims —
-        # a genuine registration error the manifest must report. (An integer
-        # injection: the estimator's sub-pixel fidelity is ~0.1-0.3 px by
-        # design, as the manifest's registration_note records.)
+        # a genuine registration error the manifest must report.
         _run(tmp_path, self._dithered_pair(tmp_path, offset_px=(2.0, 0.0)))
         manifest = _manifest(tmp_path)
         other = manifest["frames"][1]
-        assert abs(abs(other["registration"]["residual_dy_px"]) - 2.0) < 0.15
-        assert abs(other["registration"]["residual_dx_px"]) < 0.15
+        assert other["registration"]["residual_dy_px"] == pytest.approx(2.0, abs=0.05)
+        assert abs(other["registration"]["residual_dx_px"]) < 0.05
+        assert other["registration"]["n_registration_sources"] >= 10
+        assert other["registration"]["residual_error_px"] < 0.05
         assert manifest["max_registration_residual_px"] == pytest.approx(
             np.hypot(
                 other["registration"]["residual_dy_px"],
                 other["registration"]["residual_dx_px"],
             )
         )
+
+    def test_detector_fixed_structure_is_not_the_registration(self, no_cr, tmp_path):
+        """PyAutoReduce#136: structure fixed to the detector moves with the
+        dither on the sky; the old cutout correlation returned that (3, 2)."""
+        _run(tmp_path, self._dithered_pair(tmp_path, detector_pattern=True))
+        reg = _manifest(tmp_path)["frames"][1]["registration"]
+        assert reg["residual_reliable"] is True
+        assert abs(reg["residual_dy_px"]) < 0.1 and abs(reg["residual_dx_px"]) < 0.1
+
+    def test_too_few_common_sources_is_unmeasured(self, no_cr, tmp_path, capsys):
+        _run(tmp_path, self._dithered_pair(tmp_path, n_stars=0, detector_pattern=True))
+        manifest = _manifest(tmp_path)
+        assert manifest["max_registration_residual_px"] is None
+        for e in manifest["frames"]:
+            assert e["registration"]["residual_reliable"] is False
+        assert manifest["frames"][1]["registration"]["residual_dy_px"] is None
+        assert "UNMEASURED" in capsys.readouterr().out
 
     def test_registration_notice_printed(self, no_cr, tmp_path, capsys):
         # Deliberately loud during use (user request, issue #19) — pin it so
@@ -715,7 +742,7 @@ class TestLocalJacobian:
             hdul.writeto(paths[-1])
         _run(tmp_path, paths)
         manifest = _manifest(tmp_path)
-        assert manifest["version"] == 3 and "jacobian_note" in manifest
+        assert manifest["version"] == 4 and "jacobian_note" in manifest
         ref, other = (e["registration"] for e in manifest["frames"])
         assert ref["roll_deg"] == 0.0
         assert other["roll_deg"] == pytest.approx(3.0, abs=1e-5)
@@ -1079,7 +1106,7 @@ class TestJwstFrames:
         assert fragment["cr_method"]["model"] is None
         manifest = _manifest(tmp_path)
         assert manifest["source"].startswith("image3 _crf")
-        assert manifest["version"] == 3
+        assert manifest["version"] == 4
 
     def test_mjy_sr_peak_max_is_none(self):
         from autoreduce.psf.frame_epsf import _native_peak_max
@@ -1120,9 +1147,9 @@ class TestJwstFrames:
 
 class TestRegistrationReliability:
     def test_heavily_masked_pairs_flagged_and_excluded(self, no_cr, tmp_path, capsys):
-        # Both frames' cutouts hang mostly off-chip (JWST-style edge
-        # dithers): residuals are mask-geometry artifacts, so they must be
-        # flagged unreliable and the headline max must be an honest None.
+        # Both frames' cutouts hang mostly off-chip (JWST-style edge dithers)
+        # and the exposures hold one source: the residual is unmeasured and
+        # the headline max an honest None.
         from astropy.io import fits
         from astropy.wcs import WCS
 

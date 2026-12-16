@@ -51,7 +51,7 @@ from ..noise import rms as rms_mod
 from ..target import TargetSpec
 from . import cosmic_rays as cr_mod
 
-MANIFEST_VERSION = 3
+MANIFEST_VERSION = 4
 
 # The Jacobian's error is recorded within this radius of the target (the usual
 # size of a lens-modelling mask) and at the cutout corners.
@@ -488,81 +488,89 @@ def _frame_psf(hdul, extver, spec, adapter, chip_dir: Path, sky=None) -> Dict:
     return diag
 
 
-def _relative_registration(frames_dir: Path, entries: List[Dict]) -> None:
+def _relative_registration(entries: List[Dict], exposures, adapter) -> None:
     """
-    Measure every frame's registration residual against the first written
-    frame and record it in each entry's ``registration`` block.
+    Measure every frame's registration residual against the reference frame
+    and record it in each entry's ``registration`` block.
 
-    The residual is what a multi-frame modeler actually needs to know: each
-    frame is resampled onto the reference frame's pixel grid through *both*
-    shipped cutout WCS (a perfect WCS pair leaves zero shift) and the
-    remaining offset is phase-correlated. It bounds the error of treating
-    the inter-exposure shifts as perfectly known — including the SIP-only
-    serialization term the manifest's WCS note describes. The header
+    The residual is what a multi-frame modeler actually needs to know: how far
+    apart two exposures' WCS solutions put the same sky. It comes from the
+    compact sources the two whole exposures share, matched through the full
+    distortion model (:mod:`autoreduce.align.source_match`), and is expressed
+    in the reference frame's native pixels. With too few common sources it is
+    None and flagged unreliable: unmeasured, not zero. The header
     RMS_RA/RMS_DEC record the group's absolute catalog alignment instead,
     which is not the modeling-relevant quantity (issue #19).
+
+    It was measured before by phase correlation of the target cutouts. That
+    locks onto structure fixed to the detector (bad pixels, flat-field
+    residuals) and then returns the dither, 3-8 px, with a highly significant
+    peak (PyAutoReduce#136).
     """
-    from astropy.io import fits
-    from astropy.wcs import WCS
-    from scipy.ndimage import map_coordinates
+    from ..align import source_match
+    from ..validation.star_validation import star_fit_dq_policy
 
-    from ..align.registration import phase_offset
-
-    # A correlation between mostly-masked cutouts locks onto the mask
-    # geometry, not the source (JWST validation, issue #27: dithers put the
-    # target near detector edges, off-chip fractions up to ~0.6, "residuals"
-    # of ~200 px). The reference is the best-covered frame, and a pair is
-    # only *reliable* when both frames are mostly unmasked; unreliable
-    # residuals are still recorded but flagged and excluded from the
-    # headline maximum.
-    max_masked_fraction = 0.2
+    # The reference is the best-covered frame.
     ref_entry = min(entries, key=lambda e: e["n_masked_pixels"])
-    with fits.open(frames_dir / ref_entry["dir"] / "data.fits") as hdul:
-        ref = hdul[0].data.astype(float)
-        ref_wcs = WCS(hdul[0].header)
-    ny, nx = ref.shape
-    npix = float(ny * nx)
-    yy, xx = np.mgrid[0:ny, 0:nx]
-    ra, dec = ref_wcs.pixel_to_world_values(xx, yy)
-    ref_ok = ref_entry["n_masked_pixels"] / npix <= max_masked_fraction
+    ref_reg = ref_entry["registration"]
+    sources = {}
+    if len({e["source_file"] for e in entries}) > 1:
+        ok_bits = star_fit_dq_policy(adapter, None, len(exposures))["ok_bits"]
+        sigma = source_match.centroid_sigma_px(adapter)
+        wanted = {e["source_file"] for e in entries}
+        sources = {
+            Path(p).name: source_match.exposure_sources(p, ok_bits, sigma)
+            for p in exposures
+            if Path(p).name in wanted
+        }
+    to_px = np.linalg.inv(np.asarray(ref_reg["jacobian_arcsec_per_px"], dtype=float))
 
-    # The resample's boundary blends toward cval at the cutout border; a
-    # trimmed margin keeps the correlation locked on source structure
-    # rather than border artifacts (which dominate on flat backgrounds).
-    margin = 2
-
-    ref_entry["registration"]["reference"] = None
-    ref_entry["registration"]["residual_dy_px"] = 0.0
-    ref_entry["registration"]["residual_dx_px"] = 0.0
-    ref_entry["registration"]["residual_reliable"] = bool(ref_ok)
-    ref_entry["registration"]["roll_deg"] = 0.0
     for entry in entries:
-        if entry is ref_entry:
+        reg = entry["registration"]
+        reg["roll_deg"] = relative_roll_deg(
+            reg["jacobian_arcsec_per_px"], ref_reg["jacobian_arcsec_per_px"]
+        )
+        if entry["source_file"] == ref_entry["source_file"]:
+            # The reference, or another chip of the same exposure: one WCS.
+            reg.update(
+                reference=None if entry is ref_entry else ref_entry["dir"],
+                residual_dy_px=0.0,
+                residual_dx_px=0.0,
+                residual_error_px=None,
+                n_registration_sources=None,
+                residual_reliable=False,
+            )
             continue
-        with fits.open(frames_dir / entry["dir"] / "data.fits") as hdul:
-            data = hdul[0].data.astype(float)
-            wcs = WCS(hdul[0].header)
-        xk, yk = wcs.world_to_pixel_values(ra, dec)
-        resampled = map_coordinates(data, [yk, xk], order=1, mode="constant", cval=0.0)
-        # whiten=True: on real (noisy) frames phase correlation is the
-        # hole-robust estimator — the per-frame CR masks punch different
-        # zeros into each cutout, which bias plain correlation and centroids
-        # by ~0.2-0.3 px but hit the whitened phase spectrum incoherently
-        # (measured on slacs0008, issue #19).
-        dy, dx = phase_offset(
-            ref[margin:-margin, margin:-margin],
-            resampled[margin:-margin, margin:-margin],
+        match = source_match.match_offset(
+            sources[ref_entry["source_file"]],
+            sources[entry["source_file"]],
+            adapter.native_scale,
         )
-        entry["registration"]["reference"] = ref_entry["dir"]
-        entry["registration"]["roll_deg"] = relative_roll_deg(
-            entry["registration"]["jacobian_arcsec_per_px"],
-            ref_entry["registration"]["jacobian_arcsec_per_px"],
+        reg["reference"] = ref_entry["dir"]
+        reg["residual_reliable"] = match is not None
+        if match is None:
+            reg.update(
+                residual_dy_px=None,
+                residual_dx_px=None,
+                residual_error_px=None,
+                n_registration_sources=None,
+            )
+            continue
+        dx, dy = to_px @ [match["east_arcsec"], match["north_arcsec"]]
+        reg.update(
+            residual_dy_px=float(dy),
+            residual_dx_px=float(dx),
+            residual_error_px=float(
+                np.hypot(match["east_err_arcsec"], match["north_err_arcsec"])
+                / adapter.native_scale
+            ),
+            n_registration_sources=match["n_sources"],
         )
-        entry["registration"]["residual_dy_px"] = float(dy)
-        entry["registration"]["residual_dx_px"] = float(dx)
-        entry["registration"]["residual_reliable"] = bool(
-            ref_ok and entry["n_masked_pixels"] / npix <= max_masked_fraction
-        )
+    # The reference exposure is as good as the measurements against it.
+    measured = any(e["registration"]["residual_reliable"] for e in entries)
+    for entry in entries:
+        if entry["source_file"] == ref_entry["source_file"]:
+            entry["registration"]["residual_reliable"] = measured
 
 
 def package_frame_products(
@@ -645,7 +653,7 @@ def package_frame_products(
             f"covering {spec.name} — footprint/cutout geometry bug"
         )
 
-    _relative_registration(frames_dir, entries)
+    _relative_registration(entries, exposures, adapter)
     reliable = [
         float(
             np.hypot(
@@ -654,14 +662,12 @@ def package_frame_products(
             )
         )
         for e in entries
-        # A measurement needs a PAIR of well-covered frames: the reference's
-        # own zero-by-construction residual is not one.
-        if e["registration"]["residual_reliable"]
-        and e["registration"]["reference"] is not None
+        # A measurement needs a pair of exposures: the reference's own zero is
+        # not one.
+        if e["registration"]["n_registration_sources"] is not None
     ]
-    # None when no sufficiently-covered frame pair exists (e.g. every dither
-    # puts the target near a detector edge) — an honest "unmeasured", never
-    # a mask-geometry artifact presented as a shift.
+    # None when no pair of exposures shares enough sources: an honest
+    # "unmeasured", never an artifact presented as a shift.
     max_residual = max(reliable) if reliable else None
 
     units = {e["data_units"] for e in entries}
@@ -743,13 +749,14 @@ def package_frame_products(
             "per-frame registration block: wcsname/wcstype/rms/nmatches state "
             "the group's ABSOLUTE catalog alignment; residual_dy_px/"
             "residual_dx_px are the measured frame-to-frame RELATIVE "
-            "registration errors through the shipped cutout WCS (phase "
-            "correlation vs the reference frame) — the quantity multi-frame "
-            "modeling consumes. The measurement itself is limited to "
-            "~0.1-0.3 px where CR-masked pixels bite the source, so sub-0.1 "
-            "px values are consistent with zero. Treating shifts as "
-            "known-perfect is safe when these residuals are far below the "
-            "modeling scale; otherwise free per-frame (dy, dx) with priors "
+            "registration errors in the reference frame's native pixels, "
+            "from the compact sources the two exposures share "
+            "(n_registration_sources of them; residual_error_px is the "
+            "standard error) — the quantity multi-frame modeling consumes. "
+            "null means unmeasured (too few common sources), not zero. "
+            "Treating shifts as known-perfect is safe when these residuals "
+            "are far below the modeling scale; otherwise free per-frame "
+            "(dy, dx) with priors "
             "of this width"
         ),
         "jacobian_note": (
@@ -773,9 +780,8 @@ def package_frame_products(
     # story is easy to forget and the header RMS keywords invite misreading.
     if max_residual is None:
         headline = (
-            "no reliable frame pair (every frame is heavily masked/off-chip "
-            "at the target) — relative registration UNMEASURED, per-frame "
-            "flags in the manifest"
+            "no pair of exposures shares enough compact sources — relative "
+            "registration UNMEASURED, per-frame flags in the manifest"
         )
     else:
         headline = f"max relative residual {max_residual:.3f} native px"

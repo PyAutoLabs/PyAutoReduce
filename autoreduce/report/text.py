@@ -253,7 +253,7 @@ def collect_warnings(record: Dict) -> List[str]:
         out.append(f"An earlier report attempt failed: {report['error']}.")
     frames = record.get("frames") or {}
     if frames.get("max_registration_residual_px") is None and frames.get("n_chips_written"):
-        out.append("Frame-to-frame registration was not measured (no well-covered frame pair).")
+        out.append("Frame-to-frame registration was not measured (too few compact sources common to two exposures).")
     if frames.get("n_chips_written") and frames.get("n_frames_with_psf", frames["n_chips_written"]) < frames["n_chips_written"]:
         out.append(
             f"Only {frames.get('n_frames_with_psf')} of {frames['n_chips_written']} frames have their own PSF."
@@ -939,7 +939,7 @@ def build_frames_markdown(record: Dict, manifest: Dict) -> str:
         f"- **Cosmic rays**: {_fmt(manifest.get('cr_method'))}; stack rejection ran: {_fmt(manifest.get('driz_cr_run'))}",
         f"- **Bad pixels**: {(manifest.get('dq_semantics') or {}).get('policy', 'not recorded')}",
         f"- **Largest frame-to-frame registration residual**: {_fmt(manifest.get('max_registration_residual_px'))} "
-        "native pixels (values below about 0.1 are consistent with zero)",
+        "native pixels (from matched compact sources; see `residual_error_px` for each frame's error)",
         "",
         "## Frames",
         "",

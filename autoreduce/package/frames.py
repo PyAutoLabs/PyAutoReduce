@@ -32,7 +32,11 @@ skymatch's ``BKGLEVEL``.
 The cutout header carries the frame's SIP WCS (``relax=True``); the NPOL /
 D2IM lookup-table distortion is not FITS-serializable (~0.1 px), so the
 manifest also records ``target_pixel`` — the target projected through the
-full distortion model — as the exact per-frame registration anchor.
+full distortion model — as the exact per-frame registration anchor, and
+``registration.jacobian_arcsec_per_px``, the linear pixel-to-sky map at that
+point (:func:`local_jacobian`). The linear map is for modelling near the
+target: its measured error is recorded beside it, because distortion makes it
+wrong by 0.2-0.5 px at the corners of a default HST cutout (PyAutoReduce#134).
 """
 
 import json
@@ -47,7 +51,11 @@ from ..noise import rms as rms_mod
 from ..target import TargetSpec
 from . import cosmic_rays as cr_mod
 
-MANIFEST_VERSION = 2
+MANIFEST_VERSION = 3
+
+# The Jacobian's error is recorded within this radius of the target (the usual
+# size of a lens-modelling mask) and at the cutout corners.
+JACOBIAN_ERROR_RADIUS_ARCSEC = 3.5
 
 
 PRODUCT_SUFFIXES = ("_cal", "_crf", "_flc", "_flt")
@@ -200,6 +208,74 @@ def frame_sky(hdul, extver: int, adapter: InstrumentAdapter, target_xy) -> Dict:
     return record
 
 
+def _tangent_offsets(ra, dec, ra0: float, dec0: float) -> np.ndarray:
+    """(east, north) arcsec of sky positions on the tangent plane at (ra0, dec0), shape (2, n)."""
+    ra, dec, ra0, dec0 = (np.radians(v) for v in (ra, dec, ra0, dec0))
+    cos_c = np.sin(dec0) * np.sin(dec) + np.cos(dec0) * np.cos(dec) * np.cos(ra - ra0)
+    east = np.cos(dec) * np.sin(ra - ra0) / cos_c
+    north = (
+        np.cos(dec0) * np.sin(dec) - np.sin(dec0) * np.cos(dec) * np.cos(ra - ra0)
+    ) / cos_c
+    return np.degrees(np.stack([east, north])) * 3600.0
+
+
+def local_jacobian(
+    wcs,
+    x: float,
+    y: float,
+    shape: Tuple[int, int],
+    radius_arcsec: float = JACOBIAN_ERROR_RADIUS_ARCSEC,
+) -> Tuple[np.ndarray, Dict]:
+    """
+    The linear pixel-to-sky map of ``wcs`` at 0-based pixel ``(x, y)``, and
+    how far it is from the full WCS around that point.
+
+    Returns ``(jacobian, error)``. ``jacobian`` is
+    ``[[east/dx, east/dy], [north/dx, north/dy]]`` in arcsec per native pixel
+    (the mosaic CD-matrix convention, docs/design/fits_contract.md), from
+    central differences over one pixel. ``error`` holds the largest
+    difference, in native pixels, between the linear map and ``wcs``: on a
+    disc of ``radius_arcsec`` and at the corners of a ``shape`` cutout
+    centred on the point.
+    """
+    ra0, dec0 = (float(v) for v in wcs.pixel_to_world_values(x, y))
+
+    def sky(dx, dy):
+        ra, dec = wcs.pixel_to_world_values(x + np.asarray(dx), y + np.asarray(dy))
+        return _tangent_offsets(ra, dec, ra0, dec0)
+
+    s = sky([0.5, -0.5, 0.0, 0.0], [0.0, 0.0, 0.5, -0.5])
+    jacobian = np.stack([s[:, 0] - s[:, 1], s[:, 2] - s[:, 3]], axis=1)
+    inverse = np.linalg.inv(jacobian)
+
+    def max_error_px(pix):
+        return float(np.hypot(*(inverse @ sky(*pix) - pix)).max())
+
+    angle = np.linspace(0.0, 2.0 * np.pi, 36, endpoint=False)
+    ring = np.stack([np.cos(angle), np.sin(angle)])
+    disc = inverse @ np.hstack([f * radius_arcsec * ring for f in (0.25, 0.5, 0.75, 1.0)])
+    hy, hx = (shape[0] - 1) / 2.0, (shape[1] - 1) / 2.0
+    corners = np.array([[-hx, hx, -hx, hx], [-hy, -hy, hy, hy]])
+    return jacobian, {
+        "radius_arcsec": float(radius_arcsec),
+        "within_radius": max_error_px(disc),
+        "cutout_corner": max_error_px(corners),
+    }
+
+
+def relative_roll_deg(jacobian, reference) -> Optional[float]:
+    """
+    Roll of one frame relative to another from their Jacobians: the change in
+    the position angle (east of north) of the pixel axes, in degrees, as the
+    rotation closest to ``jacobian @ inv(reference)``. None when one frame is
+    mirrored with respect to the other, so no rotation relates them.
+    """
+    m = np.asarray(jacobian, dtype=float) @ np.linalg.inv(np.asarray(reference, dtype=float))
+    if np.linalg.det(m) <= 0.0:
+        return None
+    return float(np.degrees(np.arctan2(m[0, 1] - m[1, 0], m[0, 0] + m[1, 1])))
+
+
 def _sip_only_header(hdr):
     """
     Copy of a SCI header with the lookup-table distortion keywords removed.
@@ -324,6 +400,7 @@ def _package_one_chip(
     _write_product(cr_mask, out_header, chip_dir / "cr_mask.fits", np.uint8)
 
     target_cut_x, target_cut_y = cut.to_cutout_position((float(x), float(y)))
+    jacobian, jacobian_error = local_jacobian(wcs_full, float(x), float(y), shape)
     return {
         "chip": int(extver),
         "ccdchip": int(hdr["CCDCHIP"]) if "CCDCHIP" in hdr else None,
@@ -367,6 +444,10 @@ def _package_one_chip(
             "rms_ra_mas": float(hdr["RMS_RA"]) if "RMS_RA" in hdr else None,
             "rms_dec_mas": float(hdr["RMS_DEC"]) if "RMS_DEC" in hdr else None,
             "nmatches": int(hdr["NMATCHES"]) if "NMATCHES" in hdr else None,
+            # The linear pixel-to-sky map at target_pixel, full distortion
+            # model; roll_deg is added once the reference frame is known.
+            "jacobian_arcsec_per_px": jacobian.tolist(),
+            "jacobian_error_px": jacobian_error,
         },
         "psf": _frame_psf(hdul, extver, spec, adapter, chip_dir, sky),
     }
@@ -454,6 +535,7 @@ def _relative_registration(frames_dir: Path, entries: List[Dict]) -> None:
     ref_entry["registration"]["residual_dy_px"] = 0.0
     ref_entry["registration"]["residual_dx_px"] = 0.0
     ref_entry["registration"]["residual_reliable"] = bool(ref_ok)
+    ref_entry["registration"]["roll_deg"] = 0.0
     for entry in entries:
         if entry is ref_entry:
             continue
@@ -472,6 +554,10 @@ def _relative_registration(frames_dir: Path, entries: List[Dict]) -> None:
             resampled[margin:-margin, margin:-margin],
         )
         entry["registration"]["reference"] = ref_entry["dir"]
+        entry["registration"]["roll_deg"] = relative_roll_deg(
+            entry["registration"]["jacobian_arcsec_per_px"],
+            ref_entry["registration"]["jacobian_arcsec_per_px"],
+        )
         entry["registration"]["residual_dy_px"] = float(dy)
         entry["registration"]["residual_dx_px"] = float(dx)
         entry["registration"]["residual_reliable"] = bool(
@@ -665,6 +751,16 @@ def package_frame_products(
             "known-perfect is safe when these residuals are far below the "
             "modeling scale; otherwise free per-frame (dy, dx) with priors "
             "of this width"
+        ),
+        "jacobian_note": (
+            "registration.jacobian_arcsec_per_px is [[east/dx, east/dy], "
+            "[north/dx, north/dy]] at target_pixel, through the full "
+            "distortion model, in the FITS row order of data.fits. It is a "
+            "linear map: jacobian_error_px is its largest error in native "
+            "pixels within radius_arcsec of the target and at the cutout "
+            "corners. roll_deg is the frame's roll relative to the reference "
+            "frame (position angle, east of north); null if the two are "
+            "mirrored"
         ),
         "max_registration_residual_px": max_residual,
         "frames": entries,

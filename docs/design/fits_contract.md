@@ -144,13 +144,25 @@ declare their frame in two places, and in no third convention:
    (`package/frames.py`; the NPOL/D2IM lookup tables, about 0.1 px, are not
    FITS-serialisable and are dropped).
 2. **The frames manifest** (`frames/manifest.json`): `target_pixel`, the target
-   projected through the full distortion model, plus, from joint-inversion
-   phase 1c, `registration.jacobian_arcsec_per_px` (the 2x2 Jacobian of sky
-   tangent offsets east and north with respect to native pixel offsets, at
-   `target_pixel`) and `registration.roll_deg` (relative to the reference
-   entry), with `MANIFEST_VERSION` 3. That work belongs to the joint-inversion
-   epic (PyAutoMind `draft/feature/autoreduce/joint_inversion_manifest_jacobian_roll.md`);
-   this contract cites it and does not implement it.
+   projected through the full distortion model, plus, from `MANIFEST_VERSION` 3
+   (PyAutoReduce#134), `registration.jacobian_arcsec_per_px` (the 2x2 Jacobian
+   of sky tangent offsets east and north with respect to native pixel offsets,
+   at `target_pixel`) and `registration.roll_deg` (the change in position
+   angle, east of north, relative to the reference entry). Keck NIRC2 frames
+   record both as null, because their header WCS is not trusted.
+
+The Jacobian is a linear map, so it is for modelling near the target, not
+across the whole cutout. `registration.jacobian_error_px` gives its largest
+error in native pixels, within 3.5" of the target and at the cutout corners.
+On three SLACS lenses each (PyAutoReduce#134):
+
+| Frames | Within 3.5" | At the cutout corners |
+|---|---|---|
+| WFC3/IR F160W (9.2" half-width) | 0.02 px | 0.22 px |
+| ACS F814W (7.0" half-width) | 0.08 px | 0.51 px |
+
+A model that needs the whole cutout uses the header WCS or the calibrated
+exposure, not the Jacobian.
 
 The Jacobian's convention matches the mosaic matrix above
 (`[[east/dx, east/dy], [north/dx, north/dy]]`), in arcsec instead of degrees, so

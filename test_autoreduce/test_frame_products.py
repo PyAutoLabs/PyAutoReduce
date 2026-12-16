@@ -631,6 +631,98 @@ class TestRegistration:
         assert reg["residual_dy_px"] == 0.0 and reg["reference"] is None
 
 
+class TestLocalJacobian:
+    """PyAutoReduce#134: the linear pixel-to-sky map and roll in the manifest."""
+
+    @staticmethod
+    def _wcs(roll_deg=0.0, sx=0.13567, sy=0.12141, skew_deg=0.4, mirrored=True, dec=DEC):
+        """A distortion-free WCS from an explicit [[east/dx, east/dy], [north/dx, north/dy]]."""
+        from astropy.wcs import WCS
+
+        def axis(pa_deg):  # unit (east, north) at a position angle east of north
+            return np.array([np.sin(np.radians(pa_deg)), np.cos(np.radians(pa_deg))])
+
+        x_pa = roll_deg + (270.0 if mirrored else 90.0) + skew_deg
+        jac = np.stack([sx * axis(x_pa), sy * axis(roll_deg)], axis=1)
+        wcs = WCS(naxis=2)
+        wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+        wcs.wcs.crval = [RA, dec]
+        wcs.wcs.crpix = [100.5, 100.5]
+        wcs.wcs.cd = jac / 3600.0
+        return wcs, jac
+
+    @pytest.mark.parametrize("dec", [DEC, 60.0])
+    @pytest.mark.parametrize("mirrored", [True, False])
+    def test_known_map_is_recovered(self, mirrored, dec):
+        wcs, truth = self._wcs(roll_deg=-16.96, mirrored=mirrored, dec=dec)
+        jac, error = frames_mod.local_jacobian(wcs, 99.5, 99.5, (141, 141))
+        assert jac == pytest.approx(truth, abs=1e-8)
+        assert (np.linalg.det(jac) < 0) == mirrored
+        assert error["within_radius"] < 1e-4 and error["cutout_corner"] < 1e-4
+
+    def test_corner_offsets_match_astropy(self):
+        """Independent of the code's own tangent plane: SkyCoord offsets at the cutout corners."""
+        from astropy.coordinates import SkyCoord
+
+        wcs, _ = self._wcs(roll_deg=31.0, dec=41.1)
+        # Off the reference pixel, where the map differs from the CD matrix.
+        x, y = 140.3, 61.8
+        jac, _ = frames_mod.local_jacobian(wcs, x, y, (141, 141))
+        dx, dy = np.array([[-70.0, 70.0, -70.0, 70.0], [-70.0, -70.0, 70.0, 70.0]])
+        centre = SkyCoord(*wcs.pixel_to_world_values(x, y), unit="deg")
+        corners = SkyCoord(*wcs.pixel_to_world_values(x + dx, y + dy), unit="deg")
+        truth = np.stack([v.arcsec for v in centre.spherical_offsets_to(corners)])
+        miss_px = np.linalg.inv(jac) @ (jac @ np.stack([dx, dy]) - truth)
+        assert np.hypot(*miss_px).max() < 0.01
+
+    def test_distortion_is_reported_not_hidden(self):
+        from astropy.wcs import WCS
+
+        wcs = WCS(_frame_hdul(sip=True)["SCI", 1].header)
+        wcs.sip.a[2, 0] = wcs.sip.b[0, 2] = 1.0e-5  # u, v are zero at the target
+        _, error = frames_mod.local_jacobian(wcs, 99.5, 99.5, (101, 101), radius_arcsec=1.0)
+        assert error["radius_arcsec"] == 1.0
+        # u**2 * 1e-5 along each axis: 20 px at 1 arcsec, 50 px at the corner.
+        assert error["within_radius"] == pytest.approx(20.0 ** 2 * 1e-5, rel=0.02)
+        assert error["cutout_corner"] == pytest.approx(np.hypot(0.025, 0.025), rel=0.02)
+
+    @pytest.mark.parametrize("mirrored", [True, False])
+    def test_roll_is_the_change_in_position_angle(self, mirrored):
+        _, ref = self._wcs(roll_deg=10.0, mirrored=mirrored)
+        _, jac = self._wcs(roll_deg=12.5, mirrored=mirrored)
+        assert frames_mod.relative_roll_deg(jac, ref) == pytest.approx(2.5, abs=1e-9)
+        assert frames_mod.relative_roll_deg(ref, jac) == pytest.approx(-2.5, abs=1e-9)
+
+    def test_mirrored_frames_have_no_roll(self):
+        _, ref = self._wcs(mirrored=True)
+        _, jac = self._wcs(mirrored=False)
+        assert frames_mod.relative_roll_deg(jac, ref) is None
+
+    def test_manifest_fields(self, no_cr, tmp_path):
+        """Two exposures, the second rolled by 3 deg: both fields land in every entry."""
+        paths = []
+        for i, roll in enumerate((0.0, 3.0)):
+            hdul = _frame_hdul(nchips=1)
+            hdul[0].header["ROOTNAME"] = f"j8pu42v{i}q"
+            wcs, _ = self._wcs(roll_deg=roll, sx=0.05, sy=0.049, skew_deg=0.0)
+            for ext in ("SCI", "ERR", "DQ"):
+                for key in ("CDELT1", "CDELT2", "PC1_1", "PC1_2", "PC2_1", "PC2_2"):
+                    hdul[ext, 1].header.remove(key, ignore_missing=True)
+                for a in (1, 2):
+                    for b in (1, 2):
+                        hdul[ext, 1].header[f"CD{a}_{b}"] = wcs.wcs.cd[a - 1, b - 1]
+            paths.append(tmp_path / f"j8pu42v{i}q_flc.fits")
+            hdul.writeto(paths[-1])
+        _run(tmp_path, paths)
+        manifest = _manifest(tmp_path)
+        assert manifest["version"] == 3 and "jacobian_note" in manifest
+        ref, other = (e["registration"] for e in manifest["frames"])
+        assert ref["roll_deg"] == 0.0
+        assert other["roll_deg"] == pytest.approx(3.0, abs=1e-5)
+        assert np.hypot(*np.array(ref["jacobian_arcsec_per_px"])) == pytest.approx([0.05, 0.049])
+        assert ref["jacobian_error_px"]["cutout_corner"] < 0.01
+
+
 class TestFramePsf:
     def test_insufficient_stars_is_recorded_not_fatal(self, no_cr, tmp_path, capsys):
         # A starless frame ships its data products, records the PSF outcome,
@@ -987,7 +1079,7 @@ class TestJwstFrames:
         assert fragment["cr_method"]["model"] is None
         manifest = _manifest(tmp_path)
         assert manifest["source"].startswith("image3 _crf")
-        assert manifest["version"] == 2
+        assert manifest["version"] == 3
 
     def test_mjy_sr_peak_max_is_none(self):
         from autoreduce.psf.frame_epsf import _native_peak_max
@@ -1254,6 +1346,8 @@ class TestKeckFrames:
         e2 = manifest["frames"][1]
         assert e2["registration"]["offset_dy_px"] == pytest.approx(3.0)
         assert e2["registration"]["offset_dx_px"] == pytest.approx(-2.0)
+        assert e2["registration"]["jacobian_arcsec_per_px"] is None  # untrusted WCS (#134)
+        assert e2["registration"]["roll_deg"] is None
         assert e2["sky_subtracted_e"] == pytest.approx(1500.0)
         assert manifest["data_units"] == "ELECTRONS/S"
         # The blob lands centred in every stamp: offsets undone correctly.

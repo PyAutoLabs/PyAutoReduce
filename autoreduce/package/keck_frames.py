@@ -286,6 +286,13 @@ def package_keck_frame_products(
                     ),
                     "offset_dy_px": float(offset[0]),
                     "offset_dx_px": float(offset[1]),
+                    # The linear map needs a trusted WCS (PyAutoReduce#134).
+                    "jacobian_arcsec_per_px": None,
+                    "jacobian_error_px": None,
+                    "roll_deg": None,
+                    "jacobian_note": (
+                        "not recorded: the NIRC2 header WCS is untrusted"
+                    ),
                 },
                 "n_masked_pixels": int(masked.sum()),
                 "n_outlier_pixels": int(outliers.sum()),

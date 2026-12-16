@@ -1067,3 +1067,41 @@ def build_stdpsf(
     if not focus:
         record.pop("focus_per_exposure")
     return psf, psf_full, record, {"models": native_models, "fwhm_models": fwhm_models}
+
+
+# ---------------------------------------------------------------------------
+# The native PSF of one exposure (frame products, PyAutoReduce#138)
+
+# Native pixels either side of the centre in the oversampled kernel: the
+# library stamps span +-12.5.
+OVERSAMPLED_HALF_NATIVE = 12
+
+
+def frame_kernels(model, x: float, y: float, psf_shape, psf_full_shape):
+    """
+    ``(psf, psf_full, oversampled)`` of one exposure chip from its library
+    model at detector position ``(x, y)`` (0-based): the point sits on a pixel
+    centre. The first two are sampled at native pixels; ``oversampled`` holds
+    ``OVERSAMPLING`` samples per native pixel, its centre sample on the pixel
+    centre, in the rows-upward order of the frame. All have odd sides and unit
+    sum.
+
+    The library models are effective PSFs: each sample is the light a whole
+    native pixel centred there would collect. A model that convolves at the
+    finer sampling and then bins to native pixels applies the pixel twice
+    unless it first removes it from the oversampled kernel.
+    """
+    at = _AtPosition(model, x, y)
+
+    def sample(offsets_y, offsets_x):
+        yy, xx = np.meshgrid(offsets_y, offsets_x, indexing="ij")
+        k = np.asarray(at.evaluate(xx, yy, 1.0, 0.0, 0.0), dtype=float)
+        return k / k.sum()
+
+    def native(shape):
+        hy, hx = (int(s) // 2 for s in shape)
+        return sample(np.arange(-hy, hy + 1.0), np.arange(-hx, hx + 1.0))
+
+    half = OVERSAMPLED_HALF_NATIVE * OVERSAMPLING + 1
+    fine = np.arange(-half, half + 1) / OVERSAMPLING
+    return native(psf_shape), native(psf_full_shape), sample(fine, fine)

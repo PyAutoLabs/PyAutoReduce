@@ -1064,6 +1064,7 @@ def _package_frames(ctx: _StageContext) -> None:
         ctx.out_dir,
         driz_cr_run=driz_cr_run,
         source_note=source_note,
+        library_models=(ctx.native_psf or {}).get("models"),
     )
     ctx.record["frames"] = fragment
     ctx.record["package"]["products"].append("frames/manifest.json")

@@ -447,7 +447,8 @@ class TestPipelinePlumbing:
         )
 
         def fake_frames(
-            exposures, spec, adapter, out_dir, driz_cr_run, source_note=None
+            exposures, spec, adapter, out_dir, driz_cr_run, source_note=None,
+            library_models=None,
         ):
             order.append("frames")
             return {"n_chips_written": 2, "driz_cr_run": driz_cr_run}
@@ -742,7 +743,7 @@ class TestLocalJacobian:
             hdul.writeto(paths[-1])
         _run(tmp_path, paths)
         manifest = _manifest(tmp_path)
-        assert manifest["version"] == 4 and "jacobian_note" in manifest
+        assert manifest["version"] == 5 and "jacobian_note" in manifest
         ref, other = (e["registration"] for e in manifest["frames"])
         assert ref["roll_deg"] == 0.0
         assert other["roll_deg"] == pytest.approx(3.0, abs=1e-5)
@@ -1106,7 +1107,7 @@ class TestJwstFrames:
         assert fragment["cr_method"]["model"] is None
         manifest = _manifest(tmp_path)
         assert manifest["source"].startswith("image3 _crf")
-        assert manifest["version"] == 4
+        assert manifest["version"] == 5
 
     def test_mjy_sr_peak_max_is_none(self):
         from autoreduce.psf.frame_epsf import _native_peak_max
@@ -1513,3 +1514,64 @@ class TestStarredFrameBackend:
                     )
         else:
             pytest.skip("starred installed; guard path not exercised")
+
+
+class _Gaussian:
+    """A library-model stand-in: a unit-flux Gaussian, wider to the right of the chip."""
+
+    def evaluate(self, x, y, flux, x_0, y_0):
+        sigma = 1.0 + 0.001 * x_0
+        r2 = (np.asarray(x) - x_0) ** 2 + (np.asarray(y) - y_0) ** 2
+        return flux * np.exp(-0.5 * r2 / sigma**2) / (2 * np.pi * sigma**2)
+
+
+class TestLibraryFramePsf:
+    """The STScI library PSF as the frame PSF (PyAutoReduce#138)."""
+
+    def test_kernels(self):
+        from autoreduce.psf.stdpsf import frame_kernels
+
+        psf, full, fine = frame_kernels(_Gaussian(), 100.3, 50.7, (21, 21), (31, 31))
+        assert psf.shape == (21, 21) and full.shape == (31, 31) and fine.shape == (99, 99)
+        for k in (psf, full, fine):
+            assert k.sum() == pytest.approx(1.0)
+            assert np.unravel_index(k.argmax(), k.shape) == tuple(s // 2 for s in k.shape)
+        # Every fourth fine sample from the centre is the native kernel.
+        native = fine[49 - 40 : 49 + 41 : 4, 49 - 40 : 49 + 41 : 4]
+        assert np.allclose(native / native.sum(), psf, atol=1e-7)
+
+    def test_written_from_the_library_model(self, no_cr, tmp_path):
+        from astropy.io import fits
+
+        exposure = _write_exposure(tmp_path)
+        frames_mod.package_frame_products(
+            [exposure], _spec(), instruments.get("acs_wfc"), tmp_path / "out",
+            driz_cr_run=True, library_models={"j8pu42vlq_1": _Gaussian()},
+        )
+        with_model, without = (e["psf"] for e in _manifest(tmp_path)["frames"])
+        assert with_model["method"] == "stdpsf-frame"
+        assert with_model["detector_xy"] == pytest.approx([99.5, 99.5], abs=0.01)
+        chip = tmp_path / "out" / "frames" / "j8pu42vlq_chip1"
+        assert fits.getheader(chip / with_model["oversampled_file"])["OVERSAMP"] == 4
+        assert fits.getdata(chip / "psf.fits").sum() == pytest.approx(1.0)
+        # No model for a chip: the frame ePSF route, as before.
+        assert without["method"] == "none"
+        assert not (chip.parent / "j8pu42vlq_chip2" / "psf_oversampled.fits").exists()
+
+    @pytest.mark.parametrize("key, masked", [("wfc3_ir", 1), ("acs_wfc", 3)])
+    def test_dq_policy(self, no_cr, tmp_path, key, masked):
+        """WFC3/IR keeps blobs (512) and hot pixels (16), as its drizzle does."""
+        hdul = _frame_hdul(nchips=1, bunit="ELECTRONS/S")
+        for dx, bit in ((0, 512), (2, 16), (4, 4)):
+            hdul["DQ", 1].data[95, 95 + dx] = bit
+        path = tmp_path / "j8pu42vlq_flt.fits"
+        hdul.writeto(path)
+        real = instruments.get(key)
+        assert real.frame_ok_dq_bits == (528 if key == "wfc3_ir" else 0)
+        frames_mod.package_frame_products(
+            [path], _spec(instrument=key), real, tmp_path / "out",
+            driz_cr_run=True, library_models={"j8pu42vlq_1": _Gaussian()},
+        )
+        manifest = _manifest(tmp_path)
+        assert manifest["frames"][0]["n_masked_pixels"] == masked
+        assert manifest["dq_semantics"]["ok_bits"] == real.frame_ok_dq_bits

@@ -48,6 +48,9 @@ WFC3_IR = register(
         # calwf3 fits the rate up the ramp; DQ 256 = full-well saturated,
         # 2048 = signal in the zeroth read (WFC3 Data Handbook, IR DQ table).
         up_the_ramp=True,
+        # IR blobs (512) and hot pixels (16): the science drizzle keeps both
+        # (dq_bits_rows), so the frames do too (PyAutoReduce#138).
+        frame_ok_dq_bits=512 | 16,
         saturation_dq_bits=256 | 2048,
     )
 )

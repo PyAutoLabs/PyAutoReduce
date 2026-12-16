@@ -13,7 +13,8 @@ DQ, tweakreg-refined WCS in the headers) and never touches the mosaic path.
 
 Per-frame noise is the calacs/calwf3-propagated ERR extension — native-pixel
 Poisson + read noise, no correlated-noise factor (nothing has been
-resampled). Bad pixels (any DQ bit, the deepCR cosmic-ray mask, off-chip or
+resampled). Bad pixels (any DQ bit the adapter does not list as harmless on a
+frame, the deepCR cosmic-ray mask, off-chip or
 non-finite coverage) use the mosaic's masked-by-noise convention, so each
 frame's ``data.fits`` + ``noise_map.fits`` load directly as an imaging
 dataset and drop out of any chi^2. The raw ``dq.fits`` and ``cr_mask.fits``
@@ -51,7 +52,7 @@ from ..noise import rms as rms_mod
 from ..target import TargetSpec
 from . import cosmic_rays as cr_mod
 
-MANIFEST_VERSION = 4
+MANIFEST_VERSION = 5
 
 # The Jacobian's error is recorded within this radius of the target (the usual
 # size of a lens-modelling mask) and at the cutout corners.
@@ -307,6 +308,7 @@ def _package_one_chip(
     shape: Tuple[int, int],
     chip_dir: Path,
     cr_masker,
+    library_model=None,
 ) -> Dict:
     """One SCI chip -> data/noise/dq/cr_mask FITS + its manifest entry."""
     from astropy.nddata import Cutout2D
@@ -364,15 +366,16 @@ def _package_one_chip(
     sci_cps = (sci_cut_native - sky) * factor
     err_cps = err_cut * factor
 
-    # DQ policy diverges by observatory: HST DQ bits all mark suspect data
-    # (any nonzero -> masked). JWST ramps *remove* cosmic rays during slope
+    # DQ policy diverges by observatory: HST DQ bits mark suspect data (any
+    # nonzero -> masked), except the bits an adapter lists as harmless on a
+    # frame (WFC3/IR: IR blobs and hot pixels, as its drizzle keeps). JWST ramps *remove* cosmic rays during slope
     # fitting, so informational bits (JUMP_DET etc.) ride good pixels — only
     # DO_NOT_USE (bit 0, also set by image3's outlier_detection in _crf
     # products) means bad.
     if adapter.observatory == "jwst":
         dq_bad = (dq_cut & 1) != 0
     else:
-        dq_bad = dq_cut != 0
+        dq_bad = (dq_cut & ~int(getattr(adapter, "frame_ok_dq_bits", 0))) != 0
     bad = (
         dq_bad
         | cr_mask
@@ -449,20 +452,46 @@ def _package_one_chip(
             "jacobian_arcsec_per_px": jacobian.tolist(),
             "jacobian_error_px": jacobian_error,
         },
-        "psf": _frame_psf(hdul, extver, spec, adapter, chip_dir, sky),
+        "psf": _frame_psf(
+            hdul, extver, spec, adapter, chip_dir, sky, library_model, (float(x), float(y))
+        ),
     }
 
 
-def _frame_psf(hdul, extver, spec, adapter, chip_dir: Path, sky=None) -> Dict:
-    """Native ePSF for one chip; writes psf files when viable.
+def _frame_psf(
+    hdul, extver, spec, adapter, chip_dir: Path, sky=None, library_model=None, xy=None
+) -> Dict:
+    """Native PSF for one chip; writes psf files when viable.
 
-    Back-end follows ``spec.psf_backend``: "starred" (Tier-1b super-sampled ePSF
-    from the same frame stars; optional GPL/JAX extra), otherwise photutils
-    Tier-1 — including when the mosaic uses the library PSF ("stdpsf", the HST
-    default), which is not yet wired into the frame products. Both share the frame preprocessing and return ``None`` when
-    the frame is too star-poor for a PSF.
+    ``library_model`` is the STScI library PSF of this exposure chip, as the
+    mosaic's ``psf_backend="stdpsf"`` route fitted it (the HST default). It is
+    evaluated at the target's detector position ``xy`` and also written at 4x
+    sampling, ``psf_oversampled.fits`` (PyAutoReduce#138).
+
+    Without one, the back-end follows ``spec.psf_backend``: "starred" (Tier-1b
+    super-sampled ePSF from the same frame stars; optional GPL/JAX extra),
+    otherwise photutils Tier-1. Both share the frame preprocessing and return
+    ``None`` when the frame is too star-poor for a PSF.
     """
-    if spec.psf_backend == "starred":
+    oversampled = None
+    if library_model is not None:
+        from ..psf import stdpsf as stdpsf_mod
+        from ..psf.epsf import fit_moffat_fwhm
+
+        psf, psf_full, oversampled = stdpsf_mod.frame_kernels(
+            library_model, xy[0], xy[1], spec.psf_shape, spec.psf_full_shape
+        )
+        diag = {
+            "method": "stdpsf-frame",
+            "source": "the STScI library PSF of reduction.json[\"psf\"], at the target on this chip",
+            "detector_xy": [float(xy[0]), float(xy[1])],
+            "target_radec": [float(spec.ra), float(spec.dec)],
+            "oversampling": stdpsf_mod.OVERSAMPLING,
+            "oversampled_file": "psf_oversampled.fits",
+            "pixel_response_included": True,
+            **fit_moffat_fwhm(psf),
+        }
+    elif spec.psf_backend == "starred":
         from ..psf import starred_epsf as starred_mod
 
         psf, psf_full, diag = starred_mod.build_starred_frame_epsf(
@@ -485,6 +514,13 @@ def _frame_psf(hdul, extver, spec, adapter, chip_dir: Path, sky=None) -> Dict:
         fits.PrimaryHDU(psf_full.astype(np.float32)).writeto(
             chip_dir / "psf_full.fits", overwrite=True
         )
+        if oversampled is not None:
+            header = fits.Header()
+            header["OVERSAMP"] = (diag["oversampling"], "samples per native pixel")
+            header["PIXRESP"] = (True, "native pixel response included (effective PSF)")
+            fits.PrimaryHDU(oversampled.astype(np.float32), header=header).writeto(
+                chip_dir / "psf_oversampled.fits", overwrite=True
+            )
     return diag
 
 
@@ -580,6 +616,7 @@ def package_frame_products(
     out_dir: Path,
     driz_cr_run: bool,
     source_note: Optional[str] = None,
+    library_models: Optional[Dict] = None,
 ) -> Dict:
     """
     Write ``out_dir/frames/`` for every (exposure, SCI chip) covering the
@@ -588,6 +625,8 @@ def package_frame_products(
     ``driz_cr_run`` states whether stack-based rejection flagged the frames
     (HST driz_cr into the _flc DQ; JWST image3 outlier_detection into the
     _crf DQ). ``source_note`` describes the input family for the manifest.
+    ``library_models`` (``{"<rootname>_<extver>": model}``) are the library PSF
+    route's per-chip models; with them each frame's PSF is the library's.
     """
     spec = spec.resolve_final_scale(adapter)[0]  # None -> adapter's scale
     from astropy.io import fits
@@ -634,7 +673,8 @@ def package_frame_products(
                 chip_dir = frames_dir / f"{rootname}_chip{extver}"
                 try:
                     entry = _package_one_chip(
-                        hdul, extver, spec, adapter, shape, chip_dir, cr_masker
+                        hdul, extver, spec, adapter, shape, chip_dir, cr_masker,
+                        library_model=(library_models or {}).get(f"{rootname}_{extver}"),
                     )
                 except _ChipSkip as skip:
                     skipped.append(
@@ -708,9 +748,13 @@ def package_frame_products(
             ),
         }
     else:
+        ok_bits = int(getattr(adapter, "frame_ok_dq_bits", 0))
         dq_semantics = {
+            "ok_bits": ok_bits,
             "policy": (
-                "any nonzero DQ bit, deepCR CR pixel, off-chip or non-finite "
+                "any nonzero DQ bit"
+                + (f" outside {ok_bits}" if ok_bits else "")
+                + ", deepCR CR pixel, off-chip or non-finite "
                 "pixel -> masked-by-noise (noise=MASKED_NOISE_VALUE, data=0); "
                 "dq.fits/cr_mask.fits keep the raw bits"
             ),
@@ -722,7 +766,7 @@ def package_frame_products(
                 if driz_cr_run
                 else {
                     "driz_cr_note": (
-                        "single-exposure reduction: DQ carries no driz_cr "
+                        "no stack rejection ran: DQ carries no driz_cr "
                         "cosmic-ray flags; the per-frame CR mask is the only "
                         "cosmic-ray rejection"
                     )

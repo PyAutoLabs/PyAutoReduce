@@ -523,8 +523,15 @@ def _align_section(record: Dict) -> List[str]:
     sols = a.get("wcs_solutions")
     if isinstance(sols, dict):
         names = sorted(set(sols.values()))
-        lines.append(f"The archive's astrometric solution was used as delivered ({', '.join(names)}); "
-                     f"TweakReg refinement run: {_fmt(a.get('tweakreg_run'))}.")
+        if a.get("refined"):
+            before, after = a.get("a_priori") or {}, a.get("after") or {}
+            lines.append(f"The archive's astrometric solutions ({', '.join(names)}) put the exposures up to "
+                         f"{_fmt(before.get('max_offset_px'))} native pixels from their mean, so each was shifted by "
+                         f"its measured offset; {_fmt(after.get('max_offset_px'))} remains.")
+        else:
+            lines.append(f"The archive's astrometric solution was used as delivered ({', '.join(names)}).")
+            if a.get("decision"):
+                lines.append(f"Alignment check: {a['decision']}.")
     else:
         lines.append(f"WCS: {sols}; method: {a.get('method', 'n/a')}.")
     return lines + [""]

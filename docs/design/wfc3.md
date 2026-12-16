@@ -35,6 +35,34 @@ scale, R = 1.5; comparisons account for whether R is applied.)
 | saturation | ~78 ke- effective full well |
 | psf | same tiers; STScI focus-diverse ePSF grids exist for IR when tier 2 lands |
 
+### Alignment and cosmic rays on F160W (PyAutoReduce#137)
+
+Two things blur a drizzled F160W star that are not the resampling itself.
+
+- **Alignment.** The archive's WCS solutions leave these exposures 0.12 to
+  0.19 native px from their mean, so the alignment trigger fires. The check is
+  independent of the shifts: star positions fitted with the STScI library PSF
+  scatter between exposures by 0.120 px before and 0.020 px after (26 stars).
+- **Stack rejection.** `driz_cr` clips the undersampled cores of bright stars.
+  `cr_method="none"` (WFC3/IR only) switches it off and relies on calwf3's
+  up-the-ramp rejection.
+
+Core residual of drizzled point sources against the library PSF, the same
+stars before and after (three SLACS fields, median):
+
+| Grid | Archive WCS, `driz_cr` | Refined, `cr_method="none"` | Stars improved |
+|---|---|---|---|
+| 0.065", pixfrac 0.8 | 4.6% of peak | 3.6% | 15 of 15 |
+| 0.13", pixfrac 1.0 | 3.6% | 2.3% | 15 of 16 |
+
+On the exposures themselves it is about 0.8%, so the rest is the resampling.
+
+Switching the rejection off has a cost: one to three small artefacts per 18"
+cutout that `driz_cr` would have removed (8 to 16 sigma, 5.6" or more from the
+lens on these fields). `driz_cr` in turn clipped a quarter of the peak of a
+bright star 8" from slacs1430+4105. Neither touches the lens cores here. The
+default is still `driz_cr`.
+
 ## DQ bits — the blob bit, and why the IR table has three rows (issue #65)
 
 Until this landed, no bits keyword was emitted anywhere in the pipeline, so

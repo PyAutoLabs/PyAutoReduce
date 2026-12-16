@@ -83,6 +83,9 @@ class TargetSpec:
     # established per-frame CR machinery is deepCR (package/cosmic_rays.py),
     # reused here instead of adding a dependency. Default deliberately
     # unchanged pending SLACS validation (see hst_acs_pipeline.md stage 3).
+    # "none" (WFC3/IR only): no stack rejection; calwf3 has already rejected
+    # cosmic rays up the ramp, and driz_cr clips the undersampled cores of
+    # bright stars (PyAutoReduce#137, docs/design/wfc3.md).
     cr_method: str = "driz_cr"
 
     # PSF products (design doc stage 5).
@@ -144,7 +147,9 @@ class TargetSpec:
     # True keeps them; reduction.md then lists what is there.
     keep_work: bool = False
 
-    # Alignment: residual (pixels) above which TweakReg refinement triggers.
+    # Alignment (HST): when an exposure's WCS sits further than this from the
+    # exposures' mean (native pixels, measured from the compact sources they
+    # share), each WCS is shifted by its measured offset before the drizzle.
     alignment_tolerance_pix: float = 0.1
 
     # Synthetic-source injection (docs/design/simulate.md, phase 1 —
@@ -232,9 +237,9 @@ class TargetSpec:
                 "noise_calibration must be 'empirical', 'ivm' or 'ivm_times_r': "
                 f"{self.noise_calibration!r}"
             )
-        if self.cr_method not in ("driz_cr", "deepcr"):
+        if self.cr_method not in ("driz_cr", "deepcr", "none"):
             raise ValueError(
-                f"cr_method must be 'driz_cr' or 'deepcr': {self.cr_method!r}"
+                f"cr_method must be 'driz_cr', 'deepcr' or 'none': {self.cr_method!r}"
             )
         if self.psf_backend not in (None, "epsf", "starred", "stdpsf"):
             raise ValueError(

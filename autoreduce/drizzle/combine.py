@@ -65,6 +65,10 @@ def drizzle_kwargs_for(spec: TargetSpec, adapter: InstrumentAdapter, n_exposures
         # AstroDrizzle's default resetbits (4096) clears exactly the DQ bit
         # the masks were written into, silently producing an unmasked mosaic.
         kwargs.update(driz_cr=False, median=False, blot=False, resetbits=0)
+    elif multi and spec.cr_method == "none":
+        # No stack rejection (PyAutoReduce#137). The default resetbits (4096)
+        # stays on purpose: it clears CR flags an earlier drizzle left in DQ.
+        kwargs.update(driz_cr=False, median=False, blot=False)
     return kwargs
 
 

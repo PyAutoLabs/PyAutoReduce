@@ -48,6 +48,7 @@ _IDENTITY_FIELDS = ("name", "ra", "dec", "instrument", "filter_name", "proposal_
 # What each setting does, in a few plain words (the settings tables).
 SETTING_NOTES = {
     "final_scale": "output pixel size (arcsec)",
+    "recentre": "None: products on RA / Dec as given; light: on the measured lens light",
     "final_pixfrac": "drop size as a fraction of the input pixel",
     "final_kernel": "shape of each drizzled drop",
     "noise_calibration": "how the noise map is calibrated",
@@ -217,6 +218,14 @@ def collect_warnings(record: Dict) -> List[str]:
         )
     if deficit.get("detector_angle_error"):
         out.append(f"Detector-column stripe test fell back to rows and columns: {deficit['detector_angle_error']}.")
+    centring = record.get("centring") or {}
+    if centring.get("offset_arcsec", 0.0) > centring.get("warn_above_arcsec", float("inf")):
+        out.append(
+            f"The lens light is {centring['offset_arcsec']:.2f} arcsec from the centre of the cutout "
+            "(`recentre=\"light\"` makes the products on the light)."
+        )
+    elif centring.get("recentre") and not centring.get("trusted"):
+        out.append(f"The cutout was not recentred on the lens light: {centring.get('reason')}.")
     acquire = record.get("acquire") or {}
     if acquire.get("n_skipped_unusable"):
         out.append(
@@ -534,6 +543,24 @@ def _align_section(record: Dict) -> List[str]:
                 lines.append(f"Alignment check: {a['decision']}.")
     else:
         lines.append(f"WCS: {sols}; method: {a.get('method', 'n/a')}.")
+    return lines + [""]
+
+
+def _centring_section(record: Dict) -> List[str]:
+    c = record.get("centring")
+    if not c:
+        return []
+    lines = ["### Centring", ""]
+    if not c.get("trusted"):
+        lines.append(f"The centre of the lens light could not be measured: {c.get('reason')}. "
+                     "The products are at the position given.")
+        return lines + [""]
+    ra, dec = c["light_radec"]
+    lines.append(f"The lens light is centred at RA {ra:.6f}, Dec {dec:.6f}, "
+                 f"{c['light_to_target_arcsec']:.3f} arcsec from the position given.")
+    where = "on that centre" if c.get("recentred") else "on the position given"
+    lines.append(f"The products were made {where}; the light is {c['offset_arcsec']:.3f} arcsec "
+                 "from the centre of the cutout.")
     return lines + [""]
 
 
@@ -859,6 +886,7 @@ def build_markdown(record: Dict, folder: Path) -> str:
     lines += _acquire_section(record)
     lines += _align_section(record)
     lines += _drizzle_section(record)
+    lines += _centring_section(record)
     lines += _noise_section(record)
     lines += _psf_section(record)
     lines += _validation_section(record, headline)
@@ -878,7 +906,7 @@ def build_markdown(record: Dict, folder: Path) -> str:
 
 
 _KNOWN_BLOCKS = {
-    "written_at", "software", "target", "instrument", "final_scale_source", "psf_backend_source", "acquire", "align", "drizzle",
+    "written_at", "software", "target", "instrument", "final_scale_source", "psf_backend_source", "acquire", "align", "drizzle", "centring",
     "noise", "psf", "validation", "bad_pixel_policy", "package", "sky_frame", "frames", "calibration", "report",
 }
 

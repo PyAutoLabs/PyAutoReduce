@@ -393,7 +393,8 @@ centered, unit-normalized; construction method + diagnostics recorded.
 ## Stage 6 — package
 
 Cut out `data.fits` and `noise_map.fits` around the target (default 281×281;
-configurable), **preserving the cutout WCS and units in the headers** —
+configurable), centred on the RA / Dec given (see "Centring" below),
+**preserving the cutout WCS and units in the headers** —
 deviation from the legacy datasets' stripped headers, deliberately. Write the
 PSFs and `reduction.json`. Optionally emit the auxiliary modeling-prep files
 (`info.json` skeleton) but leave scientific annotations (positions, extra
@@ -801,6 +802,29 @@ Design decisions:
   block and a loud runtime notice say the frame is not modelable until the
   tier-2 model PSF (TinyTim / focus-diverse grid) lands — that tier stays
   on the roadmap.
+
+## Centring (PyAutoReduce#139)
+
+The cutout is cut on the RA / Dec given, and modelling assumes the lens is at
+(0, 0). After the combine, `package/centring.py` measures where the lens light
+is: the peak of the lightly smoothed mosaic within 0.5", refined by a windowed
+flux-weighted centroid, at two smoothing scales. `reduction.json["centring"]`
+records the measured position, its distance from the position given and from the
+cutout's centre, and a warning is raised above 0.1" or one output pixel,
+whichever is larger.
+
+`TargetSpec(recentre="light")` (HST and JWST) makes every later product, the
+cutouts, the PSF and the frame products, at the measured centre. It refuses,
+and says why, when the measurement cannot be trusted: the brightest light is at
+the edge of the search radius, the two scales disagree, nothing stands above
+the noise, or pixels are missing. It cannot tell a lens from an arc that
+outshines it within 0.5": both scales then agree on the arc. Look at the cutout
+before using it on a faint lens. `centring.product_radec` is the position the
+products were made at; `target` keeps the one asked for.
+
+The mosaic is not drizzled again, so the cut is on whole pixels and up to half
+a pixel per axis remains. On slacs1430+4105 F160W the catalogue cutout is 0.20"
+off and the recentred one 0.03", half a pixel. `centring.offset_px_yx` records what remains.
 
 ## Non-goals (phase 1)
 

@@ -35,6 +35,14 @@ class TargetSpec:
 
     cutout_shape: Tuple[int, int] = (281, 281)
 
+    # The lens-light centre is always measured and its offset from the cutout's
+    # centre recorded (reduction.json["centring"], PyAutoReduce#139). None: the
+    # products stay on ra / dec as given. "light": they are made at the measured
+    # centre instead, when that measurement can be trusted (HST and JWST). The
+    # mosaic is not drizzled again, so the cut is on whole pixels and up to
+    # half a pixel per axis remains.
+    recentre: Optional[str] = None
+
     # Drizzle dials (design doc stage 3). pixfrac and kernel are deliberately
     # user-facing: published practice spans no-drizzle -> 0.6 -> 1.0, so the
     # choice is configuration, never a buried default. final_scale
@@ -241,6 +249,8 @@ class TargetSpec:
             raise ValueError(
                 f"cr_method must be 'driz_cr', 'deepcr' or 'none': {self.cr_method!r}"
             )
+        if self.recentre not in (None, "light"):
+            raise ValueError(f"recentre must be None or 'light': {self.recentre!r}")
         if self.psf_backend not in (None, "epsf", "starred", "stdpsf"):
             raise ValueError(
                 "psf_backend must be None, 'epsf', 'starred' or 'stdpsf': "

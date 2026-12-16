@@ -10,6 +10,8 @@ after a successful reduction unless `TargetSpec.keep_work` is set. Heavy depende
 photutils) are imported inside stages so the package imports without them.
 """
 
+import dataclasses
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -865,6 +867,50 @@ def _star_identity_cache_dir(ctx: _StageContext):
     return ctx.work_dir
 
 
+def _centre(ctx: _StageContext, sci, header) -> None:
+    """
+    Measure how far the lens light is from the cutout's centre
+    (PyAutoReduce#139): ``reduction.json["centring"]``. With
+    ``recentre="light"`` and a trusted measurement, ``ctx.spec`` moves to the
+    measured centre, so every later product (cutouts, PSF, frames) is made
+    there; the position asked for stays in ``record["target"]``.
+    Without ``recentre`` this only reports, and an error is recorded.
+    """
+    from .package import centring as centring_mod
+
+    spec = ctx.spec
+    if not frame_facts_mod.rotator_label_ok(
+        ctx.adapter.combine_backend, ctx.record.get("drizzle")
+    ):
+        # A placeholder orientation: there is no RA / Dec to report (#123).
+        ctx.record["centring"] = {"trusted": False, "reason": "the mosaic has no sky orientation"}
+        return
+    try:
+        rec = centring_mod.measure_light_centre(sci, header, spec.ra, spec.dec, spec.final_scale)
+        if spec.recentre == "light" and rec["trusted"]:
+            ctx.spec = dataclasses.replace(spec, ra=rec["light_radec"][0], dec=rec["light_radec"][1])
+        if rec["trusted"]:
+            rec.update(centring_mod.offset_from_cutout_centre(
+                sci, header, rec["light_radec"], ctx.spec.ra, ctx.spec.dec,
+                spec.cutout_shape, spec.final_scale))
+    except Exception as err:  # noqa: BLE001 - a report never fails the reduction
+        if spec.recentre:
+            raise
+        rec = {"trusted": False, "reason": f"{type(err).__name__}: {err}"}
+    if rec.get("offset_arcsec", 0.0) > rec.get("warn_above_arcsec", np.inf):
+        warnings.warn(
+            f"{spec.name}: the lens light is {rec['offset_arcsec']:.2f} arcsec from the "
+            "centre of the cutout; recentre='light' makes the products on the light"
+        )
+    rec.update(
+        recentre=spec.recentre,
+        recentred=ctx.spec is not spec,
+        product_radec=[float(ctx.spec.ra), float(ctx.spec.dec)],
+        note="product_radec is the position of the cutouts, the PSF and the frame products",
+    )
+    ctx.record["centring"] = rec
+
+
 def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None:
     from astropy.io import fits
 
@@ -1171,6 +1217,10 @@ def reduce_target(
             "frame_products supports HST, JWST and Keck only "
             f"(instrument {spec.instrument!r})"
         )
+    if spec.recentre and observatory not in ("hst", "jwst"):
+        raise ValueError(
+            f"recentre supports HST and JWST only (instrument {spec.instrument!r})"
+        )
     if spec.psf_from_frames and observatory not in ("hst", "jwst"):
         # The AO path's mosaic PSF is the tier-A epoch design
         # (keck_ao.md); combining native star stamps into a drizzled
@@ -1287,6 +1337,7 @@ def reduce_target(
     sci, header, wht, exptime = _combine(ctx)
     if ctx.adapter.archive != "koa":
         _record_exposure_state(ctx, header)
+    _centre(ctx, sci, header)
     noise = _noise(ctx, sci, wht, exptime, header)
     psf, psf_full = _psf(ctx, sci, header, noise)
     _validate(ctx, sci, header, noise, psf_full)

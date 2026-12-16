@@ -79,11 +79,15 @@ rows:
     filter: F160W
     product: exposures
     bar1_stars:
-      status: in_research
+      status: passed
       ruled: true
       date: 2026-12-16
-      evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f160w.md
-      note: Star numbers accepted (0.82% median core residual, 10 point sources, library code); passes once a workspace script reproduces them from main.
+      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/138#issuecomment-7772232844
+      note: Stars on the exposures fit to a median core residual of 0.73% of the peak (18 stars, three SLACS fields), library code.
+      reproduction:
+        script: scripts/hst_wfc3_ir/exposure_stars.py
+        pyautoreduce_revision: ce5e4d3483a5bc93b6015ffe7ed80cc57e0ba526
+        result: https://github.com/PyAutoLabs/PyAutoReduce/issues/138#issuecomment-7772232844
     bar2_lensing:
       status: in_research
       ruled: true

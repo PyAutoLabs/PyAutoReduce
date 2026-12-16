@@ -130,11 +130,12 @@ def test_passed_with_reproduction_validates():
 
 
 def test_passed_without_reproduction_rejected():
-    """Astra finding 9: promoting the shipped F160W exposures row to passed, URL only, fails."""
+    """Astra finding 9: the shipped F160W exposures row cannot be passed on its URL alone."""
     data = load_record()
     row = next(r for r in data["rows"]
                if (r["instrument"], r["filter"], r["product"]) == ("hst_wfc3_ir", "F160W", "exposures"))
     row["bar1_stars"]["status"] = "passed"
+    row["bar1_stars"].pop("reproduction", None)
     errors = validate(data)
     assert any("passed requires a reproduction block" in e for e in errors), errors
 

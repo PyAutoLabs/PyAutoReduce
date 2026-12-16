@@ -94,7 +94,10 @@ class TargetSpec:
     # "none" (WFC3/IR only): no stack rejection; calwf3 has already rejected
     # cosmic rays up the ramp, and driz_cr clips the undersampled cores of
     # bright stars (PyAutoReduce#137, docs/design/wfc3.md).
-    cr_method: str = "driz_cr"
+    # None (default) takes the instrument's `default_cr_method`: "none" on
+    # WFC3/IR (ruled 2026-12-16), "driz_cr" elsewhere. Resolved once in
+    # `reduce_target`; reduction.json records the value and its source.
+    cr_method: Optional[str] = None
 
     # PSF products (design doc stage 5).
     psf_shape: Tuple[int, int] = (21, 21)
@@ -245,9 +248,9 @@ class TargetSpec:
                 "noise_calibration must be 'empirical', 'ivm' or 'ivm_times_r': "
                 f"{self.noise_calibration!r}"
             )
-        if self.cr_method not in ("driz_cr", "deepcr", "none"):
+        if self.cr_method not in (None, "driz_cr", "deepcr", "none"):
             raise ValueError(
-                f"cr_method must be 'driz_cr', 'deepcr' or 'none': {self.cr_method!r}"
+                f"cr_method must be None, 'driz_cr', 'deepcr' or 'none': {self.cr_method!r}"
             )
         if self.recentre not in (None, "light"):
             raise ValueError(f"recentre must be None or 'light': {self.recentre!r}")
@@ -343,6 +346,16 @@ class TargetSpec:
         if self.psf_backend is not None:
             return self, "user"
         return replace(self, psf_backend=getattr(adapter, "default_psf_backend", "epsf")), "adapter"
+
+    def resolve_cr_method(self, adapter) -> Tuple["TargetSpec", str]:
+        """
+        This spec with `cr_method` made concrete, and where it came from:
+        ``(spec, "user")`` when set explicitly, else a copy carrying
+        ``adapter.default_cr_method`` and ``"adapter"``.
+        """
+        if self.cr_method is not None:
+            return self, "user"
+        return replace(self, cr_method=getattr(adapter, "default_cr_method", "driz_cr")), "adapter"
 
     def as_dict(self) -> dict:
         return asdict(self)

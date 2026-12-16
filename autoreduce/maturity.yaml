@@ -81,9 +81,9 @@ rows:
     bar1_stars:
       status: in_research
       ruled: true
-      date: 2026-12-13
+      date: 2026-12-16
       evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f160w.md
-      note: Passes with the project's scripts (0.8% core RMS); library code gives 0.8% on 1430 and 0252 (docs/maturity/psf_default_hst.md), not yet from a workspace script.
+      note: Star numbers accepted (0.82% median core residual, 10 point sources, library code); passes once a workspace script reproduces them from main.
     bar2_lensing:
       status: in_research
       ruled: true

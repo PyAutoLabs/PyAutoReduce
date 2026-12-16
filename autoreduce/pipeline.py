@@ -658,7 +658,7 @@ def _star_pass_image(ctx: _StageContext, sci, header):
             f"combine backend {adapter.combine_backend!r}: the dedicated "
             "star pass applies to the astrodrizzle path only"
         )
-    elif spec.cr_method != "driz_cr":
+    elif spec.cr_method not in (None, "driz_cr"):
         reason = f"cr_method={spec.cr_method!r}: no stack rejection"
     elif spec.psf_star_pass == "science":
         reason = "psf_star_pass='science': pinned to the shipped mosaic"
@@ -1201,7 +1201,7 @@ def reduce_target(
 ) -> Dict:
     """Run the full pipeline for one target; returns the provenance record."""
     adapter = instruments.get(spec.instrument)
-    final_scale_source = psf_backend_source = None
+    final_scale_source = psf_backend_source = cr_method_source = None
     if adapter.domain == "imaging":
         # One concrete output scale for every stage: an unset final_scale
         # takes the adapter's recommendation, and reduction.json says which.
@@ -1209,6 +1209,8 @@ def reduce_target(
         # Likewise the mosaic PSF route: unset takes the instrument's default
         # (the STScI library PSF on HST, route A elsewhere).
         spec, psf_backend_source = spec.resolve_psf_backend(adapter)
+        # And the cosmic-ray route: no stack rejection on WFC3/IR.
+        spec, cr_method_source = spec.resolve_cr_method(adapter)
     observatory = getattr(adapter, "observatory", None)
     # Fail before any download — unsupported combinations are loud design
     # boundaries, not silently-skipped options.
@@ -1230,7 +1232,7 @@ def reduce_target(
             f"(instrument {spec.instrument!r})"
         )
     backend = getattr(adapter, "combine_backend", None)
-    if spec.cr_method != "driz_cr" and backend != "astrodrizzle":
+    if spec.cr_method not in (None, "driz_cr") and backend != "astrodrizzle":
         raise ValueError(
             f"cr_method={spec.cr_method!r} supports the HST astrodrizzle "
             f"path only (instrument {spec.instrument!r})"
@@ -1326,6 +1328,7 @@ def reduce_target(
             "instrument": adapter.key,
             "final_scale_source": final_scale_source,
             "psf_backend_source": psf_backend_source,
+            "cr_method_source": cr_method_source,
         },
     )
 

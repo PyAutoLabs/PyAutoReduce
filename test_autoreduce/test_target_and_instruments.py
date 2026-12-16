@@ -46,7 +46,7 @@ class TestTargetSpec:
         # The default flip to a per-frame route is human-gated on SLACS
         # validation (#61); "auto" adds no drizzle pass (#62).
         spec = TargetSpec(name="x", ra=0.0, dec=0.0)
-        assert spec.cr_method == "driz_cr"
+        assert spec.cr_method is None  # the instrument's default
         assert spec.psf_star_pass == "auto"
 
     def test_invalid_cr_method_rejected(self):

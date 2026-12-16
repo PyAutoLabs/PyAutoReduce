@@ -58,14 +58,15 @@ def drizzle_kwargs_for(spec: TargetSpec, adapter: InstrumentAdapter, n_exposures
         kwargs["driz_sep_bits"] = spec.driz_sep_bits
     if spec.final_bits is not None:
         kwargs["final_bits"] = spec.final_bits
-    if multi and spec.cr_method == "deepcr":
+    cr_method = spec.resolve_cr_method(adapter)[0].cr_method
+    if multi and cr_method == "deepcr":
         # Per-frame route (issue #61): CR masks are already in the DQ arrays
         # (apply_per_frame_cr_masks), so the stack rejection is off and the
         # combine is a plain weighted mean. resetbits=0 is load-bearing —
         # AstroDrizzle's default resetbits (4096) clears exactly the DQ bit
         # the masks were written into, silently producing an unmasked mosaic.
         kwargs.update(driz_cr=False, median=False, blot=False, resetbits=0)
-    elif multi and spec.cr_method == "none":
+    elif multi and cr_method == "none":
         # No stack rejection (PyAutoReduce#137). The default resetbits (4096)
         # stays on purpose: it clears CR flags an earlier drizzle left in DQ.
         kwargs.update(driz_cr=False, median=False, blot=False)
@@ -245,7 +246,7 @@ def combine(
     wht = _one("_wht.fits")
 
     tail = {
-        "cr_method": spec.cr_method,
+        "cr_method": spec.resolve_cr_method(adapter)[0].cr_method,
         "dq_bits": dq_bits_provenance(spec, adapter, len(exposures)),
         "sky": sky_record,
     }

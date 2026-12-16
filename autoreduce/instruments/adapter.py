@@ -82,6 +82,9 @@ class InstrumentAdapter:
     # PSF ("stdpsf", ruled 2026-12-13, PyAutoReduce#117,
     # docs/maturity/psf_default_hst.md); everything else keeps route A.
     default_psf_backend: str = "epsf"
+    # The cosmic-ray route a TargetSpec with cr_method=None takes
+    # (TargetSpec.resolve_cr_method).
+    default_cr_method: str = "driz_cr"
     # Up-the-ramp detectors (WFC3/IR, NIRCam) fit the count rate from the
     # unsaturated reads, so a full-well cut on the mosaic count rate rejects
     # usable bright stars (#97). Saturation is judged from the exposures' DQ

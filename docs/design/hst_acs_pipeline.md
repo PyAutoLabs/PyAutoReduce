@@ -90,11 +90,18 @@ exposures to < 0.1 px where the HAP single-visit WCS is off by up to 0.3 px
 exposures (aligned to Gaia where possible). Within a single visit, relative
 alignment is normally already adequate for drizzling.
 
-**Deviation trigger, not default.** Run `tweakreg` relative alignment only
-when the drizzle's cosmic-ray flagging or the final mosaic shows residual
-misregistration (elongated stars, CR-flagged galaxy cores). The pipeline
-computes an alignment diagnostic (cross-correlation of single-drizzled
-exposures) and records it; sub-0.1-pixel residuals skip TweakReg. Absolute
+**Deviation trigger, not default.** The pipeline measures how far each
+exposure's WCS sits from the exposures' mean, from the compact sources they
+share (`align/source_match.py`), and records it under `align` in
+`reduction.json`. Within `TargetSpec.alignment_tolerance_pix` (0.1 native px)
+the exposures are used as delivered. Above it, each WCS is shifted by its
+measured offset, on copies in the work directory; the cache is not changed
+(`align/diagnostics.py`, PyAutoReduce#137). The correction is a shift only:
+TweakReg is not used, because a WFC3/IR field offers too few sources (28 to 64
+per pair on the SLACS fields) to constrain more. If any exposure cannot be
+measured, none is shifted. The three SLACS F814W visits sit 0.03 to 0.07 px
+from their means and are not refined; the F160W visits sit 0.12 to 0.19 px
+from theirs and are. Absolute
 astrometry only needs to be good enough for the WCS in the cutout header —
 lens modeling works in relative arcseconds.
 

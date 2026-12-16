@@ -329,10 +329,23 @@ def _align(ctx: _StageContext) -> None:
             "method": "phase cross-correlation at combine",
         }
         return
-    ctx.record["align"] = {
+    record = {
         "wcs_solutions": align_mod.wcs_solution_names(ctx.exposures),
         "tweakreg_run": False,  # a-priori WCS accepted by default (stage 2)
     }
+    if ctx.adapter.combine_backend == "astrodrizzle":
+        # Refinement above alignment_tolerance_pix, on work-dir copies (#137).
+        from .validation.star_validation import star_fit_dq_policy
+
+        ctx.exposures, refinement = align_mod.refine(
+            ctx.exposures,
+            ctx.adapter,
+            star_fit_dq_policy(ctx.adapter, None, len(ctx.exposures))["ok_bits"],
+            ctx.spec.alignment_tolerance_pix,
+            Path(ctx.work_dir) / "aligned",
+        )
+        record.update(refinement)
+    ctx.record["align"] = record
 
 
 def _prepare_keck_frames(
@@ -644,7 +657,7 @@ def _star_pass_image(ctx: _StageContext, sci, header):
             "star pass applies to the astrodrizzle path only"
         )
     elif spec.cr_method != "driz_cr":
-        reason = f"cr_method={spec.cr_method!r}: per-frame CR masks, no stack rejection"
+        reason = f"cr_method={spec.cr_method!r}: no stack rejection"
     elif spec.psf_star_pass == "science":
         reason = "psf_star_pass='science': pinned to the shipped mosaic"
     else:
@@ -1020,7 +1033,10 @@ def _package_frames(ctx: _StageContext) -> None:
         ctx.record["package"]["products"].append("frames/manifest.json")
         return
     exposures = ctx.exposures
-    driz_cr_run = not ctx.record["drizzle"]["single_exposure_branch"]
+    driz_cr_run = (
+        not ctx.record["drizzle"]["single_exposure_branch"]
+        and ctx.spec.cr_method != "none"
+    )
     if ctx.adapter.observatory == "jwst":
         # The _crf products are the JWST analogue of driz_cr-flagged _flc
         # files: image3's outlier flags (DO_NOT_USE) and tweakreg-updated
@@ -1036,7 +1052,11 @@ def _package_frames(ctx: _StageContext) -> None:
                 "tweakreg WCS updates absent"
             )
     else:
-        source_note = "driz_cr-flagged _flc/_flt exposures (flags in place)"
+        source_note = (
+            "driz_cr-flagged _flc/_flt exposures (flags in place)"
+            if driz_cr_run
+            else "_flc/_flt exposures (no stack rejection ran, so no driz_cr flags)"
+        )
     fragment = frames_mod.package_frame_products(
         exposures,
         ctx.spec,
@@ -1163,6 +1183,12 @@ def reduce_target(
         raise ValueError(
             f"cr_method={spec.cr_method!r} supports the HST astrodrizzle "
             f"path only (instrument {spec.instrument!r})"
+        )
+    if spec.cr_method == "none" and not getattr(adapter, "up_the_ramp", False):
+        raise ValueError(
+            "cr_method='none' needs a detector whose calibration rejects cosmic "
+            f"rays up the ramp (WFC3/IR), not {spec.instrument!r}: nothing else "
+            "would remove them"
         )
     if spec.cr_method == "deepcr" and spec.instrument not in cr_mod.DEEPCR_MODELS:
         raise ValueError(

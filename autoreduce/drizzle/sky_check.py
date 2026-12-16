@@ -20,6 +20,10 @@ drizzlepac put into the science run's IVM weight map (``drizzle.sky.chips``,
 PyAutoReduce#129). The library-PSF drizzle
 (:func:`autoreduce.psf.stdpsf.drizzle_library_psf`) reuses it so its weight
 map equals the science one.
+
+`check_flat_fields` reads the same log for drizzlepac's other silent
+fallback: a flat field it cannot open becomes a constant 1 in the IVM weight
+map, and so in the noise map (PyAutoReduce#132).
 """
 
 import logging
@@ -30,6 +34,9 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 # The warning drizzlepac.sky logs when it abandons matching (drizzlepac 3.x).
 SKY_FALLBACK_MARKER = "Reverting sky computation"
 
+# The warning drizzlepac.imageObject.getflat logs before using a flat of 1 (3.x).
+MISSING_FLAT_MARKER = "Cannot find flat field file"
+
 # The SphericalPolygon method stsci.skypac's matcher calls (skymatch.py).
 SKYPAC_POLYGON_METHOD = "iter_polygons_flat"
 
@@ -39,6 +46,10 @@ DEFAULT_RUNFILE = "astrodrizzle.log"
 
 class SkyMatchFallbackError(RuntimeError):
     """AstroDrizzle replaced the configured sky matching with a simpler method."""
+
+
+class MissingFlatFieldError(RuntimeError):
+    """AstroDrizzle could not open a flat field and used a constant 1 instead."""
 
 
 class _ListHandler(logging.Handler):
@@ -82,6 +93,28 @@ def watch_drizzlepac_log(runfile: Path):
 def sky_fallback_detected(lines: Iterable[str]) -> bool:
     """True if drizzlepac logged that it abandoned sky matching. Pure."""
     return any(SKY_FALLBACK_MARKER in line for line in lines)
+
+
+def check_flat_fields(lines: Iterable[str]) -> None:
+    """
+    Raise `MissingFlatFieldError`, naming the files, if the log of one
+    AstroDrizzle run shows a flat field it could not open. Pure.
+    """
+    missing = sorted(
+        {
+            line.split(MISSING_FLAT_MARKER, 1)[1].strip().strip("'")
+            for line in lines
+            if MISSING_FLAT_MARKER in line
+        }
+    )
+    if missing:
+        raise MissingFlatFieldError(
+            f"AstroDrizzle could not open the flat field(s) {missing} and "
+            f"silently used a constant 1 (log: '{MISSING_FLAT_MARKER}'). The "
+            f"weight map, and the noise map built from it, would ignore the "
+            f"flat. Check that the CRDS references are in the cache and that "
+            f"jref/iref is an absolute path to them. See PyAutoReduce#132."
+        )
 
 
 def fallback_method(configured: str) -> str:

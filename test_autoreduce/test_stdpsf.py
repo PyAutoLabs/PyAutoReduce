@@ -282,6 +282,24 @@ class TestDrizzledGrid:
                                 drizzle_fn=lambda *a, **k: calls.append(1))
         assert calls == []
 
+    def test_missing_flat_is_an_error(self, ir_setup):
+        """PyAutoReduce#132: the library PSF is not weighted with a flat of 1."""
+        import logging
+
+        from autoreduce.drizzle.sky_check import MissingFlatFieldError
+
+        spec, exposure, tmp_path = ir_setup
+
+        def drizzle(input, output, **kwargs):
+            logging.getLogger("drizzlepac.imageObject").warning(
+                "Cannot find flat field file 'cache/x_pfl.fits'")
+            _identity_drizzle(input, output, **kwargs)
+
+        with pytest.raises(MissingFlatFieldError, match="cache/x_pfl.fits"):
+            stdpsf.build_stdpsf(
+                [exposure], spec, instruments.get("wfc3_ir"), _wcs_header(), tmp_path / "work",
+                cache_root=tmp_path / "cache", drizzle_record=_zero_sky([exposure]), drizzle_fn=drizzle)
+
     def test_relative_work_dir(self, ir_setup, monkeypatch):
         """Finding 6: a relative work_dir still finds its copies after the chdir into the drizzle dir."""
         spec, exposure, tmp_path = ir_setup

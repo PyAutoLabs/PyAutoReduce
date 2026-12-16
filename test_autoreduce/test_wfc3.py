@@ -77,3 +77,22 @@ def test_crds_environment_uses_adapter_subpath(tmp_path, monkeypatch):
     env = configure_environment(tmp_path, instruments.get("wfc3_ir"))
     assert env["iref"].endswith("references/hst/wfc3/")
     assert os.environ["iref"] == env["iref"]
+
+
+@pytest.mark.parametrize("key", ["acs_wfc", "wfc3_uvis", "wfc3_ir", "nircam_lw"])
+def test_crds_environment_is_absolute_for_a_relative_root(tmp_path, monkeypatch, key):
+    """PyAutoReduce#132: the drizzle runs in another directory, where a relative path finds no flat."""
+    import os
+
+    from autoreduce.acquire.crds import configure_environment
+
+    adapter = instruments.get(key)
+    for name in ("CRDS_SERVER_URL", "CRDS_PATH", "jref", "iref"):
+        monkeypatch.setenv(name, "")  # so monkeypatch restores what configure_environment writes
+    monkeypatch.chdir(tmp_path)
+    env = configure_environment("cache/crds", adapter)
+    assert env["CRDS_PATH"] == str(tmp_path / "cache" / "crds")
+    paths = {k: v for k, v in env.items() if k != "CRDS_SERVER_URL"}
+    assert all(os.path.isabs(v) and os.environ[k] == v for k, v in paths.items())
+    if adapter.reference_env_key != "CRDS_PATH":
+        assert env[adapter.reference_env_key].endswith("/")

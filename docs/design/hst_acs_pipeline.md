@@ -778,7 +778,15 @@ Design decisions:
   only CR rejection); re-runs clear `frames/` first so a smaller exposure
   set leaves no orphan chip directories.
 
-- **Per-frame PSF (tier 1: native ePSF; issue #21)** — each chip dir ships
+- **Per-frame PSF, library route (PyAutoReduce#138)** — with
+  `psf_backend="stdpsf"` (the HST default) each chip's PSF is the STScI library
+  model at the target, the one the mosaic PSF was drizzled from (the fitted
+  focus on ACS), plus a 4x-oversampled copy. See `fits_contract.md`, "Frame
+  products". It replaces the native ePSF below for that route, which left core
+  residuals of about 105% of peak on F160W stars and 6-8% on F814W, against
+  0.8% and 1-2% for the library.
+- **Per-frame PSF (tier 1: native ePSF; issue #21)** — with any other
+  `psf_backend`, each chip dir ships
   `psf.fits` / `psf_full.fits` built from the frame's own full chip on
   native (undrizzled, distorted) pixels: DQ-flagged pixels are NaN-screened
   (detection masks them; stamp extraction rejects windows they touch — in

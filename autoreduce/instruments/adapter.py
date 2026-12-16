@@ -87,6 +87,9 @@ class InstrumentAdapter:
     # usable bright stars (#97). Saturation is judged from the exposures' DQ
     # instead, with these bits (0 = no DQ saturation test).
     up_the_ramp: bool = False
+    # DQ bits that leave a pixel usable in the per-exposure frame products.
+    # 0 = any flagged pixel is masked.
+    frame_ok_dq_bits: int = 0
     saturation_dq_bits: int = 0
 
     def dq_bits_for(self, n_exposures: int) -> Optional[Tuple[int, int]]:

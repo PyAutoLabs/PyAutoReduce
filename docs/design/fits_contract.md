@@ -177,8 +177,16 @@ and the raw `dq.fits` / `cr_mask.fits` already carry the per-pixel weight
 information.
 
 Keck frame products (`package/keck_frames.py`) currently write no header WCS
-at all. Their registration is offset-based, in the manifest. Phase 6c of the
-data-reduction epic aligns the exposure-level products with this section.
+at all. Their registration is offset-based, in the manifest.
+
+**The frame PSF** (PyAutoReduce#138). With the STScI library PSF route
+(`psf_backend="stdpsf"`, the HST default), each frame's `psf.fits` and
+`psf_full.fits` are the library model at the target's detector position, at
+native sampling. `psf_oversampled.fits` is the same model with 4 samples per
+native pixel (`OVERSAMP`), its centre sample on a pixel centre, rows in the
+frame's own order. These are effective PSFs: the native pixel response is
+already in them (`PIXRESP`). A model that convolves at 4x and then bins to
+native pixels applies the pixel twice unless it first removes it.
 
 ## Recognising legacy frames
 

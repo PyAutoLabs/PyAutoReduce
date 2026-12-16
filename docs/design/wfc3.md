@@ -63,6 +63,25 @@ lens on these fields). `driz_cr` in turn clipped a quarter of the peak of a
 bright star 8" from slacs1430+4105. Neither touches the lens cores here. The
 default is still `driz_cr`.
 
+### Exposure-level product on F160W (PyAutoReduce#138)
+
+`frame_products=True` writes each exposure as a fitting-ready cutout: data in
+e-/s with its measured sky removed, the ERR noise map, the DQ mask, the library
+PSF at native and 4x sampling, and the frame's Jacobian and roll. DQ bits 512
+(IR blobs) and 16 (hot pixels) do not mask a pixel, as in the drizzle. Set
+`cr_method="none"` as well if a bright star's core matters.
+
+It reproduces the exposure set of the `reduce_hst_f160w` project on all 12
+SLACS exposures: data to 4e-6 e-/s after the sky difference (the library's sky
+is 0.4 to 1.3% lower), the noise exactly, the 4x PSF to 3e-5 of its peak.
+
+Scored on the exposures with the library PSF at each star, ten confirmed point
+sources (peak S/N above 100; Gaia proper motion or F814W concentration) have a
+median core residual of 0.82% of peak; eight are at 1.22% or below. The other
+two are at 3.5% (slacs0252+0039) and 4.6% (slacs0946+1006, a G = 18.9 star whose
+central pixel reads low; cause not known). The PSF shipped with the frame
+is the one at the lens, not at the stars; on the same stars it gives 1.3%.
+
 ## DQ bits — the blob bit, and why the IR table has three rows (issue #65)
 
 Until this landed, no bits keyword was emitted anywhere in the pipeline, so

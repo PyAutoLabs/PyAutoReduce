@@ -217,6 +217,8 @@ def combine(
                 output=output_name,
                 **kwargs,
             )
+    # No silent flat of 1 in the weight map (PyAutoReduce#132).
+    sky_check.check_flat_fields(log_lines)
     # No silent globalmin when matching was asked for (PyAutoReduce#127).
     sky_record = sky_check.check_sky_method(
         kwargs, log_lines, sky_check.skypac_polygon_api_present()
@@ -294,6 +296,7 @@ def combine_star_pass(
                 output=output_name,
                 **kwargs,
             )
+    sky_check.check_flat_fields(log_lines)
     sky_check.check_sky_method(
         kwargs, log_lines, sky_check.skypac_polygon_api_present()
     )

@@ -107,6 +107,9 @@ If the match step fails, drizzlepac quietly falls back to `globalmin`. The
 drizzle stage checks the log for that and stops with `SkyMatchFallbackError`
 (`autoreduce/drizzle/sky_check.py`, PyAutoReduce#127). It records the method
 actually used under `drizzle.sky` in `reduction.json`.
+drizzlepac also replaces a flat field it cannot open with a constant 1, which
+would leave the flat out of the weight and noise maps. Every AstroDrizzle run
+checks for that too and stops with `MissingFlatFieldError` (PyAutoReduce#132).
 
 **Lensing deviations (each justified):**
 

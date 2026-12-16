@@ -115,7 +115,7 @@ class _FakeImageObject:
         return np.ones((2, 2), np.float32)
 
 
-def _fake_drizzlepac(monkeypatch, fallback: bool, calls: list, ivm_sky=None):
+def _fake_drizzlepac(monkeypatch, fallback: bool, calls: list, ivm_sky=None, missing_flat=None):
     """
     A drizzlepac stand-in that writes _sci/_wht products. With ``ivm_sky``
     (``{file name: {chip: sky}}``) and an IVM weight type it builds each
@@ -131,6 +131,10 @@ def _fake_drizzlepac(monkeypatch, fallback: bool, calls: list, ivm_sky=None):
             logging.getLogger("drizzlepac.sky").warning(
                 'Reverting sky computation to "localmin" from "%s', kwargs["skymethod"]
             )
+        if missing_flat is not None:
+            log = logging.getLogger("drizzlepac.imageObject")
+            log.warning(f"Cannot find flat field file '{missing_flat}'")
+            log.warning("Treating flatfield as a constant value of '1'.")
         if ivm_sky is not None and kwargs.get("final_wht_type") == "IVM":
             for path in input:
                 skies = ivm_sky[str(path).split("/")[-1]]
@@ -178,6 +182,16 @@ class TestCombineStage:
         with pytest.raises(sky_check.SkyMatchFallbackError, match="globalmin"):
             combine_mod.combine(exposures, _ir_spec(), adapter, tmp_path / "work")
         assert calls and calls[0]["skymethod"] == "globalmin+match"
+
+    @pytest.mark.parametrize("run", [combine_mod.combine, combine_mod.combine_star_pass])
+    def test_missing_flat_stops_the_drizzle(self, tmp_path, monkeypatch, run):
+        """PyAutoReduce#132: no science or star-pass mosaic is returned with a flat of 1."""
+        calls = []
+        _fake_drizzlepac(monkeypatch, fallback=False, calls=calls, missing_flat="cache/x_pfl.fits")
+        exposures = [_write_flt(tmp_path / f"{n}_flt.fits", 0.0) for n in "ab"]
+        with pytest.raises(sky_check.MissingFlatFieldError, match="cache/x_pfl.fits"):
+            run(exposures, _ir_spec(), instruments.get("wfc3_ir"), tmp_path / "work")
+        assert len(calls) == 1
 
     def test_combine_records_the_sky_method(self, tmp_path, monkeypatch):
         _fake_drizzlepac(monkeypatch, fallback=False, calls=[])

@@ -26,10 +26,15 @@ def configure_environment(references_root: Path, adapter: InstrumentAdapter) -> 
     pure function of the target spec plus the archive, so its reference files
     live in *its* cache, not wherever the shell environment happens to point.
     The server URL is the adapter's (hst-crds vs jwst-crds).
+
+    The paths are made absolute here: the combine backends run inside a
+    scratch directory, where a relative reference path points at nothing and
+    drizzlepac replaces the flat field with 1 (PyAutoReduce#132).
     """
+    references_root = os.path.abspath(references_root)
     env = {
         "CRDS_SERVER_URL": adapter.crds_server_url,
-        "CRDS_PATH": str(references_root),
+        "CRDS_PATH": references_root,
     }
     # HST-style tools resolve references through an iraf-style variable
     # (jref$/iref$); the jwst pipeline reads CRDS_PATH directly.

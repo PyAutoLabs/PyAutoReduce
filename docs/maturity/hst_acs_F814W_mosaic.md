@@ -19,7 +19,12 @@ pixels to subhalo detection.
   held-out stars of all three lenses ([psf_default_hst.md](psf_default_hst.md)). The central misfit in 1430 is
   still open.
 - **Lensing:** the 0946 subhalo is recovered on the default reduction of the time, with empirical noise, from
-  before the library PSF became the default. Lensing with the library PSF and the excess in the lens cores are
+  before the library PSF became the default: Δlog Z 84.3 with the legacy PSF, and 81.1 with the project's own
+  focus-matched STScI library PSF, which is made in much the same way as today's default. 1430 and 0252 are null
+  with both. With the legacy PSF, Einstein radii are within 0.7% of fits to the legacy data on all three lenses; on
+  0252 the library PSF moves the mass slope by about 2 sigma (2.03 to 1.81). With the PSF that PyAutoReduce itself
+  makes there is one simple fit (isothermal mass, Gaussian source), of 1430: Einstein radius 1.464 (1.460 to 1.470,
+  3 sigma), against 1.465 from the pipeline. A full pipeline run with that PSF, and the excess in the lens cores, are
   still open.
 
 Links:

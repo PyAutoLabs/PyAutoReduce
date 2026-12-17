@@ -41,7 +41,7 @@ rows:
       ruled: true
       date: 2026-12-13
       evidence: https://github.com/PyAutoLabs/PyAutoCortex/blob/main/projects/reduce_hst_f814w.md
-      note: The 0946 subhalo is recovered on a reduction from before the library-PSF default; lensing with that PSF and the lens-core excess are still open.
+      note: The 0946 subhalo is recovered on a reduction from before the library-PSF default, with the legacy PSF and with the project's own library PSF; lensing with the PSF PyAutoReduce now makes and the lens-core excess are still open.
 
   - instrument: hst_acs
     filter: F814W

@@ -167,6 +167,35 @@ On three SLACS lenses each (PyAutoReduce#134):
 A model that needs the whole cutout uses the header WCS or the calibrated
 exposure, not the Jacobian.
 
+**Pixel scales.** Exposure pixels are not square, and on some instruments they
+are skewed too. From `MANIFEST_VERSION` 6 each entry carries
+`pixel_scales_arcsec`, the `[y, x]` scales at `target_pixel`, and
+`pixel_axes_angle_deg`, the angle on the sky between the pixel axes. Both come
+from the Jacobian, and both are null for Keck. The manifest's single
+`native_scale` is the instrument's nominal value and is not for loading a
+dataset.
+
+Two scales describe a rectangular pixel, not a skewed one. The table gives the
+largest position error within 2.5" of the target, after the best rotation
+(measured 2026-12-17):
+
+| Pixels | y by x scale | Angle | One scale (`native_scale`) | A scale per axis |
+|---|---|---|---|---|
+| WFC3/IR, 12 exposures | 0.1214-0.1219" by 0.1357-0.1359" | 89.7° | 0.141-0.144" | 0.006-0.007" |
+| ACS/WFC, 12 exposures | 0.0486-0.0488" by 0.0493-0.0494" | 84.9-85.1° | 0.165-0.176" | 0.115-0.119" |
+| WFC3/UVIS, 2 exposures | 0.0394" by 0.0396" | 86.1° | 0.096" | 0.090" |
+| NIRCam short wavelength, 8 detectors | 0.0308-0.0315" by 0.0307-0.0313" | 89.8-90.2° | 0.010-0.038" | 0.001-0.005" |
+| NIRCam long wavelength, 2 detectors | 0.0631-0.0632" by 0.0628-0.0629" | 89.9-90.1° | 0.007-0.009" | 0.002" |
+| NIRC2 narrow, 2 epochs | 0.0100" by 0.0100" | 89.9° | 0.011-0.016" | 0.003" |
+
+So a scale per axis is enough for WFC3/IR and NIRCam, while ACS/WFC and
+WFC3/UVIS need the full Jacobian. The ACS and WFC3/IR rows are the SLACS
+exposures at the lens. WFC3/UVIS is J0252+0039 F390W from its header WCS,
+without the lookup tables. The NIRCam rows are detector centres from the STScI
+aperture file (SIAF PRDOPSSOC-M-026), and the NIRC2 row is the detector centre
+from the Yelda et al. 2010 and Service et al. 2016 distortion tables; neither
+was checked on a real exposure.
+
 The Jacobian's convention matches the mosaic matrix above
 (`[[east/dx, east/dy], [north/dx, north/dy]]`), in arcsec instead of degrees, so
 one consumer convention covers both. The consumer of frame products is

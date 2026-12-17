@@ -38,6 +38,10 @@ full distortion model — as the exact per-frame registration anchor, and
 point (:func:`local_jacobian`). The linear map is for modelling near the
 target: its measured error is recorded beside it, because distortion makes it
 wrong by 0.2-0.5 px at the corners of a default HST cutout (PyAutoReduce#134).
+
+Exposure pixels are not square, so each entry also carries the (y, x) pixel
+scales and the angle between the pixel axes, both from that linear map
+(:func:`pixel_geometry`). The manifest's single ``native_scale`` is nominal.
 """
 
 import json
@@ -52,7 +56,7 @@ from ..noise import rms as rms_mod
 from ..target import TargetSpec
 from . import cosmic_rays as cr_mod
 
-MANIFEST_VERSION = 5
+MANIFEST_VERSION = 6
 
 # The Jacobian's error is recorded within this radius of the target (the usual
 # size of a lens-modelling mask) and at the cutout corners.
@@ -264,6 +268,25 @@ def local_jacobian(
     }
 
 
+def pixel_geometry(jacobian) -> Dict:
+    """
+    The shape of one pixel on the sky, from ``[[east/dx, east/dy], [north/dx,
+    north/dy]]`` in arcsec per pixel (:func:`local_jacobian`).
+
+    ``pixel_scales_arcsec`` is the length of a one-pixel step along y and
+    along x, in that (y, x) order. ``pixel_axes_angle_deg`` is the angle on
+    the sky between the two steps: 90 for a rectangular pixel. Away from 90
+    the pixel is skewed, which no pair of scales can describe.
+    """
+    x_step, y_step = np.asarray(jacobian, dtype=float).T
+    scale_x, scale_y = float(np.hypot(*x_step)), float(np.hypot(*y_step))
+    cosine = np.clip(x_step @ y_step / (scale_x * scale_y), -1.0, 1.0)
+    return {
+        "pixel_scales_arcsec": [scale_y, scale_x],
+        "pixel_axes_angle_deg": float(np.degrees(np.arccos(cosine))),
+    }
+
+
 def relative_roll_deg(jacobian, reference) -> Optional[float]:
     """
     Roll of one frame relative to another from their Jacobians: the change in
@@ -434,6 +457,7 @@ def _package_one_chip(
             }
         ),
         "target_pixel": [float(target_cut_x), float(target_cut_y)],
+        **pixel_geometry(jacobian),
         "n_masked_pixels": int(bad.sum()),
         "n_cr_pixels": int(cr_mask.sum()),
         "offchip_fraction": float(offchip.mean()),
@@ -781,6 +805,20 @@ def package_frame_products(
         "source": source_note or "as-delivered calibrated exposures",
         "frame_cutout_shape": list(shape),
         "native_scale": adapter.native_scale,
+        "native_scale_note": (
+            "nominal scale of the instrument, not for loading a dataset: "
+            "exposure pixels are not square. Use each frame's "
+            "pixel_scales_arcsec"
+        ),
+        "pixel_scales_note": (
+            "pixel_scales_arcsec is each frame's [y, x] pixel scale at "
+            "target_pixel, the column lengths of "
+            "registration.jacobian_arcsec_per_px. pixel_axes_angle_deg is "
+            "the angle on the sky between the pixel axes. Away from 90 "
+            "degrees the pixels are skewed (about 85 for ACS/WFC, 86 for "
+            "WFC3/UVIS), which two scales cannot describe: positions then "
+            "need the full Jacobian"
+        ),
         "driz_cr_run": bool(driz_cr_run),
         "cr_method": cr_method,
         "dq_semantics": dq_semantics,

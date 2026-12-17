@@ -279,6 +279,9 @@ def package_keck_frame_products(
                     centre[0] - stamp_origin[0],
                     centre[1] - stamp_origin[1],
                 ],
+                # From the linear map, which needs a trusted WCS.
+                "pixel_scales_arcsec": None,
+                "pixel_axes_angle_deg": None,
                 "registration": {
                     "method": (
                         "phase cross-correlation offsets measured at combine "
@@ -315,7 +318,12 @@ def package_keck_frame_products(
         "native_scale": adapter.native_scale,
         "native_scale_note": (
             "plate scale under revision (epoch-aware fix tracked by the "
-            "acceptance task); recorded values inherit the current adapter"
+            "acceptance task); recorded values inherit the current adapter. "
+            "Nominal, not for loading a dataset"
+        ),
+        "pixel_scales_note": (
+            "pixel_scales_arcsec and pixel_axes_angle_deg are not recorded: "
+            "the NIRC2 header WCS is untrusted"
         ),
         "cr_method": {
             "method": (

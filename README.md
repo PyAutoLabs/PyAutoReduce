@@ -16,8 +16,8 @@ For Hubble imaging reductions, install the HST tools:
 pip install "pyautoreduce[hst]"
 ```
 
-- **[Start with an example](https://github.com/PyAutoLabs/autoreduce_workspace/blob/main/scripts/start_here.py)** — follow an HST imaging reduction from archival exposures to a dataset ready for modeling.
-- **[Find your instrument](https://github.com/PyAutoLabs/autoreduce_workspace#find-your-examples)** — explore the workspace examples for HST, JWST, Keck and ALMA.
+- **[Start with an example](https://github.com/PyAutoLabs/autoreduce_workspace/blob/main/scripts/hst_acs/start_here.py)** — follow an HST imaging reduction from archival exposures to a dataset ready for modeling.
+- **[Find your instrument](https://github.com/PyAutoLabs/autoreduce_workspace/blob/main/scripts/start_here.py)** — see which example to open for HST, JWST, Keck or ALMA, and how far each reduction has been proven.
 - **[Understand the settings](https://github.com/PyAutoLabs/autoreduce_workspace/blob/main/scripts/guides/target_spec.py)** — learn how to describe your target and configure a reduction.
 
 Each instrument needs its own reduction software. Running the examples also requires network access and space for downloaded exposures; you can read them without running them.

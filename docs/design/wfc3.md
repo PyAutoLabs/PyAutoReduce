@@ -145,7 +145,17 @@ provenance (`reduction.json`), an explicit noise-map recipe with correlated-
 noise handling, tiered PSF construction with diagnostics, cache/eviction, and
 loud-failure contracts. Nothing in their steps is absent from our stage graph.
 
-## Integration finding — IR pixfrac/coverage (2026-07-08)
+## Integration finding — IR pixfrac/coverage (2026-07-08, not reproduced)
+
+> **Does not reproduce (2026-12-17).** On main at 3494ade the same target,
+> J0252+0039 F160W at 0.065″/pix with pixfrac 0.8, has **0** zero-weight pixels
+> in the cutout. That holds for 215 and 281 pixel cutouts, with `driz_cr` on
+> or off, and (215 pixels) with `final_bits=0`. The weight map's RMS over its
+> median is 0.12–0.14, inside the 0.2 limit. The cause of the July result was
+> not found. This dataset therefore no longer supports the rule of thumb below
+> that few-dither IR data need pixfrac 1.0. Check the zero-weight count and the
+> WHT-uniformity diagnostic of each run instead. The original text is kept as
+> the record.
 
 Reducing the J0252+0039 F160W snapshot (program 11202) at the recommended
 0.065″/pix with the phase-1 default pixfrac 0.8 left **230 zero-weight

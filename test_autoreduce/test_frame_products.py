@@ -726,6 +726,16 @@ class TestLocalJacobian:
         _, jac = self._wcs(mirrored=False)
         assert frames_mod.relative_roll_deg(jac, ref) is None
 
+    @pytest.mark.parametrize("skew_deg", [0.0, 5.0, -5.0])
+    @pytest.mark.parametrize("mirrored", [True, False])
+    def test_pixel_geometry_is_y_then_x(self, mirrored, skew_deg):
+        """The scales are (y, x) whatever the roll or skew; only the skew moves the angle."""
+        _, jac = self._wcs(roll_deg=31.0, skew_deg=skew_deg, mirrored=mirrored)
+        geometry = frames_mod.pixel_geometry(jac)
+        assert geometry["pixel_scales_arcsec"] == pytest.approx([0.12141, 0.13567])
+        expected = 90.0 - skew_deg if mirrored else 90.0 + skew_deg
+        assert geometry["pixel_axes_angle_deg"] == pytest.approx(expected)
+
     def test_manifest_fields(self, no_cr, tmp_path):
         """Two exposures, the second rolled by 3 deg: both fields land in every entry."""
         paths = []
@@ -743,7 +753,12 @@ class TestLocalJacobian:
             hdul.writeto(paths[-1])
         _run(tmp_path, paths)
         manifest = _manifest(tmp_path)
-        assert manifest["version"] == 5 and "jacobian_note" in manifest
+        assert manifest["version"] == 6 and "jacobian_note" in manifest
+        assert "not for loading" in manifest["native_scale_note"]
+        assert "skewed" in manifest["pixel_scales_note"]
+        for e in manifest["frames"]:
+            assert e["pixel_scales_arcsec"] == pytest.approx([0.049, 0.05])  # (y, x)
+            assert e["pixel_axes_angle_deg"] == pytest.approx(90.0, abs=1e-3)
         ref, other = (e["registration"] for e in manifest["frames"])
         assert ref["roll_deg"] == 0.0
         assert other["roll_deg"] == pytest.approx(3.0, abs=1e-5)
@@ -1107,7 +1122,7 @@ class TestJwstFrames:
         assert fragment["cr_method"]["model"] is None
         manifest = _manifest(tmp_path)
         assert manifest["source"].startswith("image3 _crf")
-        assert manifest["version"] == 5
+        assert manifest["version"] == 6
 
     def test_mjy_sr_peak_max_is_none(self):
         from autoreduce.psf.frame_epsf import _native_peak_max
@@ -1376,6 +1391,8 @@ class TestKeckFrames:
         assert e2["registration"]["offset_dx_px"] == pytest.approx(-2.0)
         assert e2["registration"]["jacobian_arcsec_per_px"] is None  # untrusted WCS (#134)
         assert e2["registration"]["roll_deg"] is None
+        assert e2["pixel_scales_arcsec"] is None and e2["pixel_axes_angle_deg"] is None
+        assert "not for loading" in manifest["native_scale_note"]
         assert e2["sky_subtracted_e"] == pytest.approx(1500.0)
         assert manifest["data_units"] == "ELECTRONS/S"
         # The blob lands centred in every stamp: offsets undone correctly.

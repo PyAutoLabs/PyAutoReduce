@@ -184,7 +184,7 @@ def test_ruled_unresearched_bar_needs_no_page(tmp_path):
 def test_shipped_record_is_ruled():
     for row in autoreduce.maturity():
         for bar in (row.bar1_stars, row.bar2_lensing):
-            assert bar.ruled and bar.date in ("2026-12-13", "2026-12-16") and bar.evidence.startswith("https://")
+            assert bar.ruled and bar.date in ("2026-12-13", "2026-12-16", "2026-12-17") and bar.evidence.startswith("https://")
 
 
 def test_renderers():

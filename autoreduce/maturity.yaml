@@ -47,11 +47,11 @@ rows:
     filter: F814W
     product: exposures
     bar1_stars:
-      status: unresearched
+      status: in_research
       ruled: true
-      date: 2026-12-13
-      evidence: https://github.com/PyAutoLabs/PyAutoReduce/issues/106
-      note: Not yet tested.
+      date: 2026-12-17
+      evidence: https://github.com/PyAutoLabs/autoreduce_workspace/pull/32
+      note: 18 bright stars in three SLACS fields have a median core residual of 0.83% of peak, against 2.68% on the mosaic; more fields and an independent review are still needed.
     bar2_lensing:
       status: unresearched
       ruled: true

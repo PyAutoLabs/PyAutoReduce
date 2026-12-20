@@ -117,6 +117,42 @@ class TestFinalScaleResolution:
         assert record["final_scale_source"] == "user"
 
     @pytest.mark.parametrize(
+        "final_scale, source", [(None, "adapter"), (0.08, "user")]
+    )
+    def test_stage_by_stage_drive_records_the_same_source(
+        self, monkeypatch, tmp_path, final_scale, source
+    ):
+        # A driver that builds the stage context itself and runs the stages
+        # in turn (no reduce_target) must record where the scale came from,
+        # exactly as reduce_target does for the same spec.
+        import json
+
+        from autoreduce import pipeline
+        from autoreduce.package import provenance as provenance_mod
+
+        spec = TargetSpec(
+            name="ir", ra=43.0, dec=-1.0, instrument="wfc3_ir",
+            filter_name="F160W", final_scale=final_scale,
+        )
+        _, via_reduce_target = self._reduce_stubbed(
+            monkeypatch, tmp_path / "route_a", spec
+        )
+
+        out_dir = tmp_path / "route_b" / spec.name
+        out_dir.mkdir(parents=True)
+        ctx = pipeline._StageContext(
+            spec=spec, adapter=instruments.get("wfc3_ir"), cache=None,
+            out_dir=out_dir, work_dir=out_dir,
+        )
+        for stage in ("_acquire", "_align", "_combine", "_package"):
+            getattr(pipeline, stage)(ctx)  # stubbed by _reduce_stubbed
+        provenance_mod.write_reduction_json(out_dir, ctx.record)
+        via_stages = json.loads((out_dir / "reduction.json").read_text())
+
+        assert via_reduce_target["final_scale_source"] == source
+        assert via_stages["final_scale_source"] == source
+
+    @pytest.mark.parametrize(
         "key, scale",
         [("acs_wfc", 0.05), ("wfc3_uvis", 0.0396), ("wfc3_ir", 0.065),
          ("nircam_sw", 0.03), ("nircam_lw", 0.06),

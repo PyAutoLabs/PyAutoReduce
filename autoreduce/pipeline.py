@@ -78,7 +78,12 @@ class _StageContext:
         # Every stage reads a concrete output scale; reduce_target has
         # usually resolved it already (idempotent), this covers direct use.
         if self.adapter.domain == "imaging":
-            self.spec = self.spec.resolve_final_scale(self.adapter)[0]
+            self.spec, scale_source = self.spec.resolve_final_scale(self.adapter)
+            # Record where the scale came from on every route. reduce_target
+            # passes the source it resolved on the original spec (by now the
+            # spec is concrete and would read "user"), so keep that one.
+            if self.record.get("final_scale_source") is None:
+                self.record["final_scale_source"] = scale_source
             self.spec = self.spec.resolve_psf_backend(self.adapter)[0]
 
 

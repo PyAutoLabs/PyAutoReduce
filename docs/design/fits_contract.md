@@ -222,13 +222,15 @@ native pixels applies the pixel twice unless it first removes it.
 
 ## Recognising legacy frames
 
-Datasets made before PyAutoReduce are not in this frame. B's F160W handoff
-(Science `development/reduce_hst_f160w/wiki/project/handoff_pyautoreduce.md`)
-measured two cases:
+Datasets made before PyAutoReduce are not in this frame. The F160W
+science project measured two cases:
 
 - **Legacy SLACS** (F814W and the like): `rot90(north_up, 3)`, plus a roll of
-  1 to 3 pixels. In pixel terms, (y, x) in the north-up frame = (x, -y) in the
-  legacy frame. The legacy files have stripped headers, so nothing in the file
+  1 to 3 pixels. For the pixel coordinates (y, x) of the same source,
+  with (y', x') measured on the legacy file loaded with `orientation="native"`:
+  a north-up file also loaded `native` has (y, x) = (x', -y'), and one loaded by
+  default (`orientation="wcs"`) has (y, x) = (-x', -y'), because that load flips
+  the rows. Rotating the legacy array first avoids choosing between the two. The legacy files have stripped headers, so nothing in the file
   says so. Recognise them by cross-correlating against a PyAutoReduce reduction
   of the same target at the four 90-degree rotations, allowing a small roll.
 - **Legacy F160W**: a free-angle affine, theta = 306.77 degrees, flipped. It is

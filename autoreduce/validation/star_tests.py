@@ -22,7 +22,8 @@ them. Three tests, promoted from the science projects that first ran them
   per-exposure error and adds none; above 1: the combination adds PSF error.
 
 plus :func:`pixels_per_fwhm`, the sampling fact that predicts which data
-drizzle cleanly (ACS F814W 1.65, WFC3/IR F160W 1.31 native pixels per FWHM).
+drizzle cleanly (native pixels per FWHM: ACS F814W about 1.5, WFC3/IR F160W
+about 1.1).
 
 **The PSF is an input.** Every test takes PSF callables with one signature,
 
@@ -469,17 +470,19 @@ def _star_ids(n: int, ids: Optional[Sequence[str]]) -> List[str]:
 def pixels_per_fwhm(psf: np.ndarray, pixel_scale: float, native_scale: Optional[float] = None) -> Dict:
     """
     The PSF FWHM in native detector pixels: the sampling fact that predicts
-    whether a drizzle can be clean (handoff F5: ACS F814W 1.65, Euclid VIS
-    1.55, WFC3/IR F160W 1.31 — below ~1.5 no output scale removes the
-    checkerboard).
+    whether a drizzle can be clean. The pipeline measures about 1.5 for ACS
+    F814W and 1.1 for WFC3/IR F160W. Earlier measurements read higher (F814W
+    1.65, Euclid VIS 1.55, F160W 1.31), and the rule that no output scale
+    removes the checkerboard below ~1.5 was set with those, so treat it as a
+    rough guide.
 
     ``psf`` is a kernel sampled at ``pixel_scale`` arcsec/pixel (the mosaic
     kernel, or a native kernel with ``pixel_scale = native_scale``).
 
     The two differ: drizzling broadens the PSF (the drop size and output
     grid convolve it), more so at coarser output scales and larger pixfrac.
-    The handoff's 1.31 (F160W) and 1.65 (F814W) are native values; measured
-    on the drizzled kernels the same data give 1.36-1.72 (F160W, 0.065"-0.13")
+    The earlier 1.31 (F160W) and 1.65 (F814W) are native values; measured
+    on the drizzled kernels the same data gave 1.36-1.72 (F160W, 0.065"-0.13")
     and 1.80 (F814W, 0.05"). The pipeline records both, labelled
     (``validation.pixels_per_fwhm.drizzled_kernel`` / ``.native``). The FWHM
     is the elliptical-Moffat geometric-mean FWHM (the ePSF build diagnostic);

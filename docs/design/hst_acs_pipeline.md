@@ -341,7 +341,7 @@ mosaic. Never pair a native-frame PSF with a drizzled image.
   fields are typically star-poor): model PSFs raytraced per exposure with
   TinyTim, focus ("breathing") estimated by matching whatever stars exist,
   per the COSMOS weak-lensing method ([Rhodes et al.
-  2007](https://arxiv.org/abs/astro-ph/0701480) — focus recoverable to
+  2007](https://arxiv.org/abs/astro-ph/0702140) — focus recoverable to
   <1 μm rms from few stars). Per-exposure model PSFs are then **drizzled
   through the same AstroDrizzle footprint** as the science frames, which
   handles the drizzled-PSF invariant exactly. TinyTim's maintenance status is

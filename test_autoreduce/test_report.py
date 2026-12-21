@@ -243,6 +243,20 @@ class TestReport:
         assert "a_chip1" in fmd and "epsf-tier1" in fmd
         assert "frames/reduction.md" in (folder / "reduction.md").read_text()
 
+    @pytest.mark.parametrize("instrument, filter_name", [("wfc3_ir", "F160W"), ("acs_wfc", "F814W")])
+    def test_each_report_shows_the_row_of_its_own_product(self, instrument, filter_name):
+        record = {"instrument": instrument, "target": {"name": "lens", "filter_name": filter_name}}
+        frames = text_mod.build_frames_markdown(record, {})
+        mosaic = "\n".join(text_mod._maturity_section(record))
+        for text, product, other in ((frames, "exposures", "mosaic"), (mosaic, "mosaic", "exposures")):
+            (row,) = autoreduce.maturity(instrument=text_mod.MATURITY_INSTRUMENT[instrument],
+                                         filter=filter_name, product=product)
+            assert f"/ {filter_name} / {product}**" in text and f"/ {filter_name} / {other}**" not in text
+            assert row.bar1_stars.label in text and row.bar1_stars.note in text
+
+    def test_frames_without_a_record_claim_no_maturity(self):
+        assert "How far this kind" not in text_mod.build_frames_markdown({}, {"target": {"name": "lens"}})
+
     def test_kept_work_is_listed(self, tmp_path):
         folder = _dataset(tmp_path / "lens", _record(keep_work=True))
         (folder / "work").mkdir()

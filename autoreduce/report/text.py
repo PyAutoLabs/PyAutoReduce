@@ -377,10 +377,10 @@ def star_headline(validation: Optional[Dict]) -> Dict:
 # Sections
 
 
-def _maturity_section(record: Dict) -> List[str]:
+def _maturity_section(record: Dict, product: str = "mosaic") -> List[str]:
+    """The record row for this instrument and filter; ``product`` is ``mosaic`` or ``exposures``."""
     target = record.get("target") or {}
     instrument = record.get("instrument") or target.get("instrument")
-    product = "mosaic"
     m_inst = MATURITY_INSTRUMENT.get(instrument or "")
     filt = target.get("filter_name")
     lines = ["## How far this kind of reduction is proven", ""]
@@ -984,9 +984,10 @@ def build_frames_markdown(record: Dict, manifest: Dict) -> str:
         f"- **Largest frame-to-frame registration residual**: {_fmt(manifest.get('max_registration_residual_px'))} "
         "native pixels (from matched compact sources; see `residual_error_px` for each frame's error)",
         "",
-        "## Frames",
-        "",
     ]
+    if record:
+        lines += _maturity_section(record, product="exposures")
+    lines += ["## Frames", ""]
     rows = []
     for e in manifest.get("frames") or []:
         reg = e.get("registration") or {}

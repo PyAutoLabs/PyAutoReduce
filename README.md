@@ -4,10 +4,10 @@
 
 ## Getting Started
 
-PyAutoReduce is not on PyPI yet, so install it from GitHub. The core package is:
+Install the core package:
 
 ```bash
-pip install "pyautoreduce @ git+https://github.com/PyAutoLabs/PyAutoReduce"
+pip install pyautoreduce
 ```
 
 Don't run `pip install autoreduce`: that is a different project with the same import name.
@@ -15,7 +15,7 @@ Don't run `pip install autoreduce`: that is a different project with the same im
 For Hubble imaging reductions, install the HST tools:
 
 ```bash
-pip install "pyautoreduce[hst] @ git+https://github.com/PyAutoLabs/PyAutoReduce"
+pip install "pyautoreduce[hst]"
 ```
 
 - **[Start with an example](https://github.com/PyAutoLabs/autoreduce_workspace/blob/main/scripts/hst_acs/start_here.py)** — follow an HST imaging reduction from archival exposures to a dataset ready for modeling.

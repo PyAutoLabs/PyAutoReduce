@@ -23,6 +23,16 @@ try:
 except PackageNotFoundError:
     __version__ = "0.0.dev0"
 
+# The workspace/library version check needs `autonerves`: the `workspace` extra,
+# which autoarray also installs. It brings JAX, so it is not a base dependency
+# (PyAutoReduce#161), and without it the check is skipped.
+try:
+    from autonerves import check_version as _check_version
+except ImportError:
+    pass
+else:
+    _check_version(__version__)
+
 from .target import TargetSpec
 from .pipeline import reduce_target
 

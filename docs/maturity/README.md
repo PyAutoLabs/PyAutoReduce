@@ -20,8 +20,9 @@ autoreduce.maturity(instrument="hst_wfc3_ir")
   its status is a proposal, shown as "(proposed)".
 - **Nothing is deleted.** An instrument nobody has checked keeps its code and scripts. It just says it is
   unresearched.
-- **Passed means reproducible from main.** A bar counts as passed only when code on PyAutoReduce `main` reproduces
-  the result through the autoreduce_workspace script. A result from a science project's own scripts is evidence for
+- **Passed means reproducible from a release.** A bar counts as passed only when released PyAutoReduce code, which
+  users can install, reproduces the result through the autoreduce_workspace script. Code that is only on `main` has to
+  wait for the next release. A result from a science project's own scripts is evidence for
   "in research", not a pass. The record says how the pass was reproduced in a `reproduction:` block, and the tests
   reject a `passed` bar without one. The tests check that the evidence is written down; a person still decides
   whether it is good enough.
@@ -55,7 +56,7 @@ decision page in this folder. The unit tests check all of this.
 
 ### The reproduction block
 
-A `passed` bar records how the result was reproduced from PyAutoReduce `main`. All three fields are needed and
+A `passed` bar records how the result was reproduced from a PyAutoReduce release. All three fields are needed and
 none may be empty. The unit tests check their format, not the repositories:
 
 ```yaml
@@ -73,13 +74,13 @@ none may be empty. The unit tests check their format, not the repositories:
 
 - `script`: the autoreduce_workspace script that reproduces the result, as a relative path with forward slashes
   that starts `scripts/` and ends `.py`, with no `..` in it.
-- `pyautoreduce_revision`: the PyAutoReduce `main` commit it ran on, as the full 40-character lowercase SHA (not a
-  short SHA or a branch name).
+- `pyautoreduce_revision`: the PyAutoReduce commit it ran on, as the full 40-character lowercase SHA (not a
+  short SHA or a branch name). It must be in a release: `git tag --contains <SHA>` lists the releases that have it.
 - `result`: where the reproduced numbers are (an issue comment, a Cortex ledger entry or a results page). Any
   non-empty text.
 
 The checks are on the format only. They do not confirm that the script exists in autoreduce_workspace or that
-the commit is on PyAutoReduce `main`: the person ruling the bar checks that.
+the commit is in a release: the person ruling the bar checks that.
 
 ## Decision pages
 

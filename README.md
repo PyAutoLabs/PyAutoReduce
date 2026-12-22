@@ -22,6 +22,8 @@ pip install "pyautoreduce[hst]"
 - **[Find your instrument](https://github.com/PyAutoLabs/autoreduce_workspace/blob/main/scripts/start_here.py)** — see which example to open for HST, JWST, Keck or ALMA, and how far each reduction has been proven.
 - **[Understand the settings](https://github.com/PyAutoLabs/autoreduce_workspace/blob/main/scripts/guides/target_spec.py)** — learn how to describe your target and configure a reduction.
 
+To be told when your copy of the examples needs a newer PyAutoReduce, also install `"pyautoreduce[workspace]"`. It installs JAX, so it is optional.
+
 Each instrument needs its own reduction software. Running the examples also requires network access and space for downloaded exposures; you can read them without running them.
 
 ## What You Get

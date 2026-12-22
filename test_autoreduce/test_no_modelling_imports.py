@@ -7,7 +7,7 @@ and any remaining prototypes, and fails if one imports autolens, autogalaxy,
 autoarray or autofit, at any depth (module level, inside a function, or under
 a try/except). Downstream fits of PyAutoReduce products live in
 autolens_workspace_test `scripts/imaging/data_preparation/reduce_parity/`.
-`autonerves` is allowed (ruling D4).
+`autonerves` is allowed, as an optional extra (ruling D4, PyAutoReduce#161).
 """
 
 import ast

@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use PyAutoReduce in your research, please cite it, and the telescope software your reduction uses."
+title: "PyAutoReduce: Telescope Data for Galaxy and Lens Modeling"
+type: software
+authors:
+  - family-names: Nightingale
+    given-names: James
+    orcid: "https://orcid.org/0000-0002-8987-7401"
+license: MIT
+repository-code: "https://github.com/PyAutoLabs/PyAutoReduce"
+url: "https://pypi.org/project/pyautoreduce/"

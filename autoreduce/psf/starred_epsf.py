@@ -78,8 +78,8 @@ def _require_starred():
         raise StarredUnavailableError(
             "Tier-1b STARRED ePSF back-end requested but the optional 'starred' "
             "package is not installed. Install the GPL-isolated extra "
-            "(`pip install \"pyautoreduce[starred] @ git+https://github.com/PyAutoLabs/PyAutoReduce\"`) to use it — this is a hard "
-            "stop, not a fall-through to the photutils Tier-1 ePSF."
+            "(`pip install \"pyautoreduce[starred]\"`) to use it — this is a "
+            "hard stop, not a fall-through to the photutils Tier-1 ePSF."
         ) from exc
     return starred
 

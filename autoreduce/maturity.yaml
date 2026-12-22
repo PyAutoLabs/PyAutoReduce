@@ -14,7 +14,7 @@
 #
 #   A `passed` bar also needs a `reproduction:` block (schema 2,
 #   PyAutoReduce#113): `script` (the autoreduce_workspace script),
-#   `pyautoreduce_revision` (the PyAutoReduce main commit it ran on) and
+#   `pyautoreduce_revision` (the commit it ran on, in a release) and
 #   `result` (where the reproduced numbers are). Each decision page states
 #   every bar's verdict on its own line, `Bar 1 verdict: <status>` and
 #   `Bar 2 verdict: <status>`, matching this file.

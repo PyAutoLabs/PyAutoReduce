@@ -537,6 +537,16 @@ def test_star_table_keeps_our_column_names():
     assert not {"x_centroid", "y_centroid"} & set(table.colnames)
 
 
+def test_no_detections_is_recorded_not_warned(tmp_path):
+    """An empty field is reported once, in the star_selection record."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        table, rec = _select(_field(star_xy=[], galaxy_xy=[]), _acs(), tmp_path)
+    assert table is None
+    assert rec["reference"] == "none"
+    assert rec["reason"] == "no detections on the star-pass mosaic"
+
+
 def test_up_the_ramp_without_exposures_records_no_saturation_cut(tmp_path):
     img = _field(galaxy_xy=[], star_amp=3000.0)
     ir_like = dataclasses.replace(

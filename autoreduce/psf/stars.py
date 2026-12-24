@@ -11,6 +11,7 @@ decided afterwards, from Gaia DR3 or an anchored stellar locus
 (:mod:`autoreduce.psf.star_identity`, PyAutoReduce#97).
 """
 
+import warnings
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -92,9 +93,14 @@ def detect_sources(
     the saturation cut is not applied here, so :func:`apply_cuts` can let a
     star confirmed by Gaia through the roundness cut and count saturated
     stars as neighbours (their rings must not become candidates).
+
+    Returns None when nothing is detected. The callers report that (the
+    ``star_selection`` record, or :class:`~autoreduce.psf.epsf.InsufficientStarsError`),
+    so photutils' own no-detections warning is suppressed here.
     """
     from astropy.stats import sigma_clipped_stats
     from photutils.detection import DAOStarFinder
+    from photutils.utils.exceptions import NoDetectionsWarning
 
     # Mosaics carry NaN outside the coverage footprint (JWST especially).
     finite = np.isfinite(sci)
@@ -107,7 +113,9 @@ def detect_sources(
         roundness_range=(-limit, limit),
         peak_max=None,
     )
-    sources = finder(np.nan_to_num(sci - median), mask=~finite)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NoDetectionsWarning)
+        sources = finder(np.nan_to_num(sci - median), mask=~finite)
     if sources is None or len(sources) == 0:
         return None
     return _with_our_column_names(sources)

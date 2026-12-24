@@ -32,7 +32,10 @@ dependencies = [
     "numpy>=1.24.0,<3.0.0",
     "astropy>=5.0",
     "astroquery>=0.4.6",
-    "photutils>=1.8",
+    # 3.0: DAOStarFinder's sharpness_range / roundness_range / peak_max and
+    # x_centroid / y_centroid (autoreduce/psf/stars.py), and EPSFStar's flux
+    # argument (autoreduce/psf/epsf.py), which 2.x does not accept.
+    "photutils>=3.0",
     "PyYAML>=6.0.1",
     # reduction.png, the per-dataset quality sheet (autoreduce/report/);
     # imported lazily, so `import autoreduce` does not load it.

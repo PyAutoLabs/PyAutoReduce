@@ -544,7 +544,7 @@ def test_no_detections_is_recorded_not_warned(tmp_path):
         table, rec = _select(_field(star_xy=[], galaxy_xy=[]), _acs(), tmp_path)
     assert table is None
     assert rec["reference"] == "none"
-    assert rec["reason"] == "no detections on the star-pass mosaic"
+    assert rec["reason"] == "no star-like detections on the star-pass mosaic"
 
 
 def test_up_the_ramp_without_exposures_records_no_saturation_cut(tmp_path):

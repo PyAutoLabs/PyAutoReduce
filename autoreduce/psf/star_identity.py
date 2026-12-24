@@ -570,7 +570,7 @@ def select_stars(
     }
     sources = stars_mod.detect_sources(sci, selection)
     if sources is None:
-        record.update(reference="none", reason="no detections on the star-pass mosaic")
+        record.update(reference="none", reason="no star-like detections on the star-pass mosaic")
         return None, record
     x = np.asarray(sources["xcentroid"], dtype=float)
     y = np.asarray(sources["ycentroid"], dtype=float)

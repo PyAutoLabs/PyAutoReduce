@@ -94,7 +94,8 @@ def detect_sources(
     star confirmed by Gaia through the roundness cut and count saturated
     stars as neighbours (their rings must not become candidates).
 
-    Returns None when nothing is detected. The callers report that (the
+    Returns None when nothing is detected, or when no detection passes the
+    finder's sharpness and roundness cuts. The callers report that (the
     ``star_selection`` record, or :class:`~autoreduce.psf.epsf.InsufficientStarsError`),
     so photutils' own no-detections warning is suppressed here.
     """

@@ -49,6 +49,12 @@ from .target import TargetSpec
 # the row/column test until they are calibrated too.
 _DETECTOR_ANGLE_INSTRUMENTS = ("acs_wfc",)
 
+# weight.fits: what the drizzle weight named by WHTTYPE is.
+_WEIGHT_TYPE_COMMENTS = {
+    "IVM": "combine weight: inverse variance",
+    "INV_BKG_VAR": "combine weight: inverse background variance",
+}
+
 
 @dataclass
 class _StageContext:
@@ -969,9 +975,11 @@ def _package(ctx: _StageContext, sci, header, wht, noise, psf, psf_full) -> None
     drizzle_rec = ctx.record["drizzle"]
     weight_type = drizzle_rec.get("weight_type") or (drizzle_rec.get("drizzle_kwargs") or {}).get(
         "final_wht_type") or "unknown"
+    # astropy truncates a comment that overruns the 80-character card, so each
+    # one describes the recorded type only.
     weight_header["WHTTYPE"] = (
         str(weight_type),
-        "combine weight (IVM inverse variance; INV_BKG_VAR inverse background variance)",
+        _WEIGHT_TYPE_COMMENTS.get(str(weight_type), "combine weight type"),
     )
     cutout_mod.write_fits(wht_cut, weight_header, out_dir / "weight.fits")
     # ...and the cutout-wide statistic still averages the lens away: a stripe

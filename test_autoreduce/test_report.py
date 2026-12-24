@@ -394,13 +394,20 @@ def test_package_writes_weight_fits_on_the_data_grid(tmp_path):
     assert np.allclose(weight, 1000.0, rtol=0.1)
 
 
-@pytest.mark.parametrize("drizzle, expected", [
-    ({"weight_type": "IVM", "resample_kwargs": {"pixel_scale": 0.03}}, "IVM"),  # JWST: no drizzle_kwargs
-    ({"weight_type": "INV_BKG_VAR", "nirc2_kwargs": {"kernel": "square"}}, "INV_BKG_VAR"),  # Keck NIRC2
-    ({"drizzle_kwargs": {"final_wht_type": "IVM"}}, "IVM"),  # a record from before weight_type
+@pytest.mark.parametrize("drizzle, expected, comment", [
+    # JWST: no drizzle_kwargs
+    ({"weight_type": "IVM", "resample_kwargs": {"pixel_scale": 0.03}}, "IVM",
+     "combine weight: inverse variance"),
+    # Keck NIRC2
+    ({"weight_type": "INV_BKG_VAR", "nirc2_kwargs": {"kernel": "square"}}, "INV_BKG_VAR",
+     "combine weight: inverse background variance"),
+    # a record from before weight_type
+    ({"drizzle_kwargs": {"final_wht_type": "IVM"}}, "IVM", "combine weight: inverse variance"),
+    ({"weight_type": "EXP"}, "EXP", "combine weight type"),
 ])
-def test_weight_fits_names_every_backends_weight_type(tmp_path, drizzle, expected):
-    """Finding 17: WHTTYPE comes from the backend-independent drizzle.weight_type."""
+def test_weight_fits_names_every_backends_weight_type(tmp_path, drizzle, expected, comment):
+    """Finding 17: WHTTYPE comes from the backend-independent drizzle.weight_type,
+    and its comment reaches the file whole (a FITS card is 80 characters)."""
     from autoreduce import instruments
     from autoreduce import pipeline as pipeline_mod
 
@@ -423,7 +430,9 @@ def test_weight_fits_names_every_backends_weight_type(tmp_path, drizzle, expecte
     ctx.record["drizzle"] = dict(drizzle)
     pipeline_mod._package(ctx, sci, header, np.full(big, 1000.0), np.full(big, 0.01),
                           _gauss((21, 21), 1.5), _gauss((61, 61), 1.5))
-    assert fits.getheader(out / "weight.fits")["WHTTYPE"] == expected
+    weight_h = fits.getheader(out / "weight.fits")
+    assert weight_h["WHTTYPE"] == expected
+    assert weight_h.comments["WHTTYPE"] == comment
 
 
 def test_combine_provenance_records_the_weight_type():

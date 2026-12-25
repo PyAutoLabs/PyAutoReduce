@@ -11,6 +11,7 @@ decided afterwards, from Gaia DR3 or an anchored stellar locus
 (:mod:`autoreduce.psf.star_identity`, PyAutoReduce#97).
 """
 
+import warnings
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -92,9 +93,15 @@ def detect_sources(
     the saturation cut is not applied here, so :func:`apply_cuts` can let a
     star confirmed by Gaia through the roundness cut and count saturated
     stars as neighbours (their rings must not become candidates).
+
+    Returns None when nothing is detected, or when no detection passes the
+    finder's sharpness and roundness cuts. The callers report that (the
+    ``star_selection`` record, or :class:`~autoreduce.psf.epsf.InsufficientStarsError`),
+    so photutils' own no-detections warning is suppressed here.
     """
     from astropy.stats import sigma_clipped_stats
     from photutils.detection import DAOStarFinder
+    from photutils.utils.exceptions import NoDetectionsWarning
 
     # Mosaics carry NaN outside the coverage footprint (JWST especially).
     finite = np.isfinite(sci)
@@ -103,16 +110,32 @@ def detect_sources(
     finder = DAOStarFinder(
         fwhm=selection.fwhm_pix,
         threshold=selection.detection_sigma * std,
-        sharplo=selection.sharp_range[0],
-        sharphi=selection.sharp_range[1],
-        roundlo=-limit,
-        roundhi=limit,
-        peakmax=None,
+        sharpness_range=tuple(selection.sharp_range),
+        roundness_range=(-limit, limit),
+        peak_max=None,
     )
-    sources = finder(np.nan_to_num(sci - median), mask=~finite)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NoDetectionsWarning)
+        sources = finder(np.nan_to_num(sci - median), mask=~finite)
     if sources is None or len(sources) == 0:
         return None
-    return sources
+    return _with_our_column_names(sources)
+
+
+def _with_our_column_names(sources):
+    """
+    A plain table of the finder's output with our position column names.
+
+    The star tables of this package carry ``xcentroid`` / ``ycentroid``.
+    photutils 3.0 renamed its own columns to ``x_centroid`` / ``y_centroid``
+    and removes the old names in 4.0, so they are translated here, the only
+    place a photutils star table enters the package.
+    """
+    from astropy.table import QTable
+
+    table = QTable(sources)
+    table.rename_columns(("x_centroid", "y_centroid"), ("xcentroid", "ycentroid"))
+    return table
 
 
 def round_mask(sources, round_limit: float) -> np.ndarray:

@@ -10,6 +10,7 @@ the point).
 
 import dataclasses
 import sys
+import warnings
 
 import numpy as np
 import pytest
@@ -522,6 +523,28 @@ def test_up_the_ramp_keeps_bright_unsaturated_stars_and_reads_saturation_from_dq
     assert rec["saturation"]["peak_max"] is None
     assert rec["n_removed_by_saturation_cut"] == 1
     assert _xy(table) == _expected(STAR_XY[1:])
+
+
+def test_star_table_keeps_our_column_names():
+    """photutils 3 calls the positions ``x_centroid`` / ``y_centroid``; our
+    tables keep ``xcentroid`` / ``ycentroid`` and read without a deprecation
+    warning (photutils 4 removes its old names)."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        table = stars_mod.detect_sources(_field(galaxy_xy=[]), stars_mod.StarSelection())
+        assert _xy(table) == _expected(STAR_XY)
+    assert {"xcentroid", "ycentroid"} <= set(table.colnames)
+    assert not {"x_centroid", "y_centroid"} & set(table.colnames)
+
+
+def test_no_detections_is_recorded_not_warned(tmp_path):
+    """An empty field is reported once, in the star_selection record."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        table, rec = _select(_field(star_xy=[], galaxy_xy=[]), _acs(), tmp_path)
+    assert table is None
+    assert rec["reference"] == "none"
+    assert rec["reason"] == "no star-like detections on the star-pass mosaic"
 
 
 def test_up_the_ramp_without_exposures_records_no_saturation_cut(tmp_path):

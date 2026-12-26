@@ -788,11 +788,10 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     from astropy.wcs import WCS, FITSFixedWarning
 
     from ..drizzle import combine as combine_mod
-    from ..drizzle import sky_check
-    from ..drizzle._common import chdir_scratch
+    from ..drizzle._common import _run_astrodrizzle
 
-    # Absolute paths before chdir_scratch: AstroDrizzle runs inside the drizzle
-    # directory, where a relative work_dir points somewhere else (finding 6).
+    # Absolute: AstroDrizzle runs inside the drizzle directory, where a relative
+    # work_dir points somewhere else (finding 6).
     work_dir = Path(os.path.abspath(work_dir))
     frames_dir, drz_dir = work_dir / "frames", work_dir / "drizzle"
     for d in (frames_dir, drz_dir):
@@ -843,17 +842,8 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     for rec in records:
         rec["ivm_sky"] = used_sky.get((rec["file"], rec["extver"]))
     output_name = f"{spec.name}_stdpsf".lower()
-    if drizzle_fn is None:
-        from drizzlepac import astrodrizzle
-
-        drizzle_fn = astrodrizzle.AstroDrizzle
-    with chdir_scratch(drz_dir) as d:
-        runfile = d / kwargs.get("runfile", sky_check.DEFAULT_RUNFILE)
-        with sky_check.watch_drizzlepac_log(runfile) as log_lines:
-            drizzle_fn(input=[str(p) for p in copies], output=output_name, **kwargs)
-        # The library PSF's weight map needs the flat too (PyAutoReduce#132).
-        sky_check.check_flat_fields(log_lines)
-        hits = sorted(Path(d).glob(f"{output_name}*_sci.fits"))
+    drz_dir, _ = _run_astrodrizzle(copies, output_name, drz_dir, kwargs, drizzle_fn)
+    hits = sorted(drz_dir.glob(f"{output_name}*_sci.fits"))
     if len(hits) != 1:
         raise FileNotFoundError(f"expected one drizzled library PSF mosaic, got {hits}")
     with fits.open(hits[0]) as hdul:

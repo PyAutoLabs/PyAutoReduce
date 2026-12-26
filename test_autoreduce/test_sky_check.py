@@ -5,8 +5,10 @@ environment guard for the polygon API stsci.skypac's matcher needs.
 """
 
 import logging
+import os
 import sys
 import types
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -192,6 +194,32 @@ class TestCombineStage:
         with pytest.raises(sky_check.MissingFlatFieldError, match="cache/x_pfl.fits"):
             run(exposures, _ir_spec(), instruments.get("wfc3_ir"), tmp_path / "work")
         assert len(calls) == 1
+
+    @pytest.mark.parametrize("run", [combine_mod.combine, combine_mod.combine_star_pass])
+    def test_a_failed_drizzle_restores_the_process(self, tmp_path, monkeypatch, run):
+        """
+        Relative exposures reach AstroDrizzle as absolute paths, the run is
+        inside the scratch directory, and only the science run records the IVM
+        sky. An exception puts the working directory and drizzlepac back.
+        """
+        _fake_drizzlepac(monkeypatch, fallback=False, calls=[])
+        original = _FakeImageObject.buildIVMmask
+        seen = {}
+
+        def fail(input, output, **kwargs):
+            seen.update(input=list(input), cwd=os.getcwd(),
+                        captured=_FakeImageObject.buildIVMmask is not original)
+            raise ValueError("drizzle failed")
+
+        monkeypatch.setattr(sys.modules["drizzlepac.astrodrizzle"], "AstroDrizzle", fail)
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(ValueError, match="drizzle failed"):
+            run([Path("a_flt.fits")], _ir_spec(), instruments.get("wfc3_ir"), Path("work"))
+        assert seen["input"] == [str(tmp_path / "a_flt.fits")]
+        assert Path(seen["cwd"]) == (tmp_path / "work").resolve()
+        assert seen["captured"] is (run is combine_mod.combine)
+        assert Path(os.getcwd()) == tmp_path.resolve()
+        assert _FakeImageObject.buildIVMmask is original
 
     def test_combine_records_the_sky_method(self, tmp_path, monkeypatch):
         _fake_drizzlepac(monkeypatch, fallback=False, calls=[])

@@ -1,18 +1,19 @@
 """
-Shared combine-backend plumbing: the scratch-directory discipline and the
-provenance fragment both backends emit identically.
+Shared combine-backend plumbing: the scratch-directory discipline, the guarded
+AstroDrizzle run and the provenance fragment the backends emit identically.
 """
 
 import os
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, List
+from typing import Callable, Dict, List, Sequence, Tuple
 
 import numpy as np
 
 from ..instruments import InstrumentAdapter
 from ..noise.rms import casertano_r
 from ..target import TargetSpec
+from . import sky_check
 from .diagnostics import check_weight_uniformity
 
 
@@ -27,6 +28,43 @@ def chdir_scratch(output_dir: Path):
         yield output_dir
     finally:
         os.chdir(cwd)
+
+
+def _run_astrodrizzle(
+    inputs: Sequence,
+    output_name: str,
+    scratch_dir: Path,
+    kwargs: Dict,
+    drizzle_fn: Callable = None,
+) -> Tuple[Path, List[str]]:
+    """
+    One AstroDrizzle run inside ``scratch_dir``, shared by the science, star-pass
+    and library-PSF drizzles. Returns the resolved scratch directory and the log
+    lines of this run; raises `sky_check.MissingFlatFieldError` if drizzlepac
+    used a flat of 1. The sky-method check stays with the callers, because the
+    library PSF drizzle has no sky step.
+
+    Drizzlepac lowercases output filenames internally, which breaks absolute
+    paths containing capitals on case-sensitive filesystems, so ``output_name``
+    is a relative, already-lowercase root and the run is inside the scratch
+    directory. This also keeps AstroDrizzle's cwd scratch files contained.
+
+    ``drizzle_fn`` replaces ``astrodrizzle.AstroDrizzle``, which is imported
+    only when it is needed.
+    """
+    if drizzle_fn is None:
+        from drizzlepac import astrodrizzle
+
+        drizzle_fn = astrodrizzle.AstroDrizzle
+    # Absolute before the chdir: the run is inside the scratch dir (PyAutoReduce#119).
+    inputs = [os.path.abspath(p) for p in inputs]
+    with chdir_scratch(scratch_dir) as scratch_dir:
+        runfile = scratch_dir / kwargs.get("runfile", sky_check.DEFAULT_RUNFILE)
+        with sky_check.watch_drizzlepac_log(runfile) as log_lines:
+            drizzle_fn(input=inputs, output=output_name, **kwargs)
+    # No silent flat of 1 in the weight map (PyAutoReduce#132).
+    sky_check.check_flat_fields(log_lines)
+    return scratch_dir, log_lines
 
 
 def combine_provenance(

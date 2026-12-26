@@ -10,7 +10,6 @@ of median-combining, and the provenance records the branch taken.
 """
 
 import glob
-import os
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -197,40 +196,30 @@ def combine(
         )
 
     from astropy.io import fits
+
+    # Imported here, not in the shared run: without drizzlepac this must stop
+    # before the per-frame masks below are written into the exposures.
     from drizzlepac import astrodrizzle
 
-    from ._common import chdir_scratch, combine_provenance
+    from ._common import _run_astrodrizzle, combine_provenance
     from . import sky_check
 
-    # Drizzlepac lowercases output filenames internally, which breaks absolute
-    # paths containing capitals on case-sensitive filesystems — so run inside
-    # the scratch dir with a relative, already-lowercase output root. This
-    # also keeps AstroDrizzle's cwd scratch files contained.
     output_name = f"{spec.name}_{spec.filter_name}".lower()
     per_frame_cr = None
     if len(exposures) > 1 and spec.cr_method == "deepcr":
         per_frame_cr = apply_per_frame_cr_masks(exposures, adapter)
     kwargs = drizzle_kwargs_for(spec, adapter, len(exposures))
-    # Absolute before the chdir: the run is inside the scratch dir (PyAutoReduce#119).
-    inputs = [os.path.abspath(p) for p in exposures]
-    with chdir_scratch(output_dir) as output_dir:
-        runfile = output_dir / kwargs.get("runfile", sky_check.DEFAULT_RUNFILE)
-        with sky_check.watch_drizzlepac_log(runfile) as log_lines, \
-                sky_check.capture_ivm_sky() as ivm_sky:
-            astrodrizzle.AstroDrizzle(
-                input=inputs,
-                output=output_name,
-                **kwargs,
-            )
-    # No silent flat of 1 in the weight map (PyAutoReduce#132).
-    sky_check.check_flat_fields(log_lines)
+    with sky_check.capture_ivm_sky() as ivm_sky:
+        output_dir, log_lines = _run_astrodrizzle(
+            exposures, output_name, output_dir, kwargs, astrodrizzle.AstroDrizzle
+        )
     # No silent globalmin when matching was asked for (PyAutoReduce#127).
     sky_record = sky_check.check_sky_method(
         kwargs, log_lines, sky_check.skypac_polygon_api_present()
     )
     # The sky in the science IVM per chip; the library PSF reuses it (#129).
     sky_record.update(
-        sky_check.chip_sky_record(ivm_sky, sky_check.header_sky(inputs))
+        sky_check.chip_sky_record(ivm_sky, sky_check.header_sky(exposures))
     )
     output_root = str(output_dir / output_name)
 
@@ -284,24 +273,14 @@ def combine_star_pass(
             f"(instrument {adapter.key!r})"
         )
 
-    from drizzlepac import astrodrizzle
-
-    from ._common import chdir_scratch
+    from ._common import _run_astrodrizzle
     from . import sky_check
 
     output_name = f"{spec.name}_{spec.filter_name}_starpass".lower()
     kwargs = star_pass_kwargs_for(spec, adapter, len(exposures))
-    # Absolute before the chdir: the run is inside the scratch dir (PyAutoReduce#119).
-    inputs = [os.path.abspath(p) for p in exposures]
-    with chdir_scratch(output_dir) as output_dir:
-        runfile = output_dir / kwargs.get("runfile", sky_check.DEFAULT_RUNFILE)
-        with sky_check.watch_drizzlepac_log(runfile) as log_lines:
-            astrodrizzle.AstroDrizzle(
-                input=inputs,
-                output=output_name,
-                **kwargs,
-            )
-    sky_check.check_flat_fields(log_lines)
+    output_dir, log_lines = _run_astrodrizzle(
+        exposures, output_name, output_dir, kwargs
+    )
     sky_check.check_sky_method(
         kwargs, log_lines, sky_check.skypac_polygon_api_present()
     )

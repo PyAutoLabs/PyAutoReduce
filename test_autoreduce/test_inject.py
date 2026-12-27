@@ -343,7 +343,7 @@ def _cal_hdul(exptime=1000.0, shape=(200, 200), photmjsr=0.5, pixar_sr=2.0e-14):
 
 
 class TestInjectJwst:
-    def _run(self, tmp_path, flux_jy=1.0e-6, pixar_sr=2.0e-14):
+    def _run(self, tmp_path, flux_jy=1.0e-6, pixar_sr=2.0e-14, **extra):
         pytest.importorskip("drizzle")
         exposure = tmp_path / "jw01727_cal.fits"
         if not exposure.exists():
@@ -353,6 +353,7 @@ class TestInjectJwst:
             input_data=_gaussian_input(flux=flux_jy),
             instrument="nircam_sw",
             inject_pixel_scale=0.015,
+            **extra,
         )
         adapter = instruments.get(spec.instrument)
         work_dir = tmp_path / "work"
@@ -384,6 +385,32 @@ class TestInjectJwst:
         err = fits.getdata(paths[0], ("ERR", 1))
         assert np.all(err >= 0.005 - 1e-12)
         assert err.max() > 0.005
+
+    @pytest.mark.parametrize("flux_jy", [2.0e-9, 5.0e-10, 1.0e-11])
+    def test_faint_sources_are_injected(self, tmp_path, flux_jy):
+        """The overlap cut is a fraction of the input flux, not 1 nJy."""
+        from astropy.io import fits
+
+        # A long exposure, so the Poisson scatter is small beside the flux.
+        _cal_hdul(exptime=1.0e8).writeto(tmp_path / "jw01727_cal.fits")
+        (paths, fragment), _, pixar_sr = self._run(tmp_path, flux_jy=flux_jy)
+        assert len(fragment["frames"][0]["chips"]) == 1
+        added_sb = (fits.getdata(paths[0], ("SCI", 1)) - 0.02).sum()
+        assert added_sb * pixar_sr * 1e6 == pytest.approx(flux_jy, rel=0.02)
+
+    @pytest.mark.parametrize(
+        "flux_jy, offset_deg", [(5.0e-10, 1.0), (1.0e-6, 1.0), (0.0, 0.0)]
+    )
+    def test_off_chip_or_empty_is_still_skipped(self, tmp_path, flux_jy, offset_deg):
+        from astropy.io import fits
+
+        (paths, fragment), _, _ = self._run(
+            tmp_path, flux_jy=flux_jy, inject_position=(RA + offset_deg, DEC)
+        )
+        assert fragment["frames"][0]["chips"] == []
+        assert np.array_equal(
+            fits.getdata(paths[0], ("SCI", 1)), np.full((200, 200), 0.02)
+        )
 
 
 class TestNoOverlap:

@@ -55,17 +55,34 @@ def reject_crowded(
     With ``peak`` given, a source j counts as a neighbour of i only when
     ``peak[j] >= neighbour_peak_ratio * peak[i]`` (ring-aware crowding).
     ``neighbour`` restricts which sources can act as neighbours at all.
+
+    Only the close pairs are held in memory, not every pair: a mosaic that
+    keeps its cosmic rays (``psf_star_pass="no_cr"``) has tens of thousands of
+    sources.
     """
-    n = len(x)
-    d2 = (x[:, None] - x[None, :]) ** 2 + (y[:, None] - y[None, :]) ** 2
-    d2[np.arange(n), np.arange(n)] = np.inf
-    close = d2 < min_separation**2
+    from scipy.spatial import cKDTree
+
+    # A non-finite position is close to nothing.
+    finite = np.flatnonzero(np.isfinite(x) & np.isfinite(y))
+    tree = cKDTree(np.column_stack([x[finite], y[finite]]))
+    # The tree's radius is inclusive, so search slightly wider and let the
+    # strict cut below decide.
+    pairs = tree.query_pairs(min_separation * (1.0 + 1.0e-6), output_type="ndarray")
+    i, j = finite[pairs[:, 0]], finite[pairs[:, 1]]
+    close = (x[i] - x[j]) ** 2 + (y[i] - y[j]) ** 2 < min_separation**2
+    i, j = i[close], j[close]
+
+    # Each pair both ways round: `other` as a neighbour of `source`.
+    source, other = np.concatenate([i, j]), np.concatenate([j, i])
+    counts = np.ones(len(source), dtype=bool)
     if peak is not None and neighbour_peak_ratio > 0.0:
         peak = np.asarray(peak, dtype=float)
-        close &= peak[None, :] >= neighbour_peak_ratio * peak[:, None]
+        counts &= peak[other] >= neighbour_peak_ratio * peak[source]
     if neighbour is not None:
-        close &= np.asarray(neighbour, dtype=bool)[None, :]
-    return ~close.any(axis=1)
+        counts &= np.asarray(neighbour, dtype=bool)[other]
+    keep = np.ones(len(x), dtype=bool)
+    keep[source[counts]] = False
+    return keep
 
 
 def reject_edges(

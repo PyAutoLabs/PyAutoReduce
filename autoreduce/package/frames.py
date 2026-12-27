@@ -56,7 +56,10 @@ from ..noise import rms as rms_mod
 from ..target import TargetSpec
 from . import cosmic_rays as cr_mod
 
-MANIFEST_VERSION = 6
+# 7: Keck frames record target_pixel as [x, y] like the others; up to 6 they
+# recorded [y, x]. A cr_method="deepcr" reduction records driz_cr_run false; up
+# to 6 it recorded true, although no stack rejection ran.
+MANIFEST_VERSION = 7
 
 # The Jacobian's error is recorded within this radius of the target (the usual
 # size of a lens-modelling mask) and at the cutout corners.
@@ -773,6 +776,24 @@ def package_frame_products(
         }
     else:
         ok_bits = int(getattr(adapter, "frame_ok_dq_bits", 0))
+        # cr_method="deepcr" writes its masks into driz_cr's DQ bit before the
+        # drizzle, for more than one exposure only (drizzle/combine.py).
+        deepcr_in_dq = spec.cr_method == "deepcr" and len(exposures) > 1
+        cr_bit_meaning = "AstroDrizzle driz_cr cosmic ray"
+        cr_note = (
+            "no stack rejection ran: DQ carries no driz_cr "
+            "cosmic-ray flags; the per-frame CR mask is the only "
+            "cosmic-ray rejection"
+        )
+        if deepcr_in_dq:
+            cr_bit_meaning = (
+                "deepCR per-frame cosmic ray, written into AstroDrizzle's "
+                "driz_cr bit"
+            )
+            cr_note = (
+                "no stack rejection ran (cr_method='deepcr'): the cosmic-ray "
+                "flags in DQ bit 4096 are per-frame deepCR masks, not driz_cr"
+            )
         dq_semantics = {
             "ok_bits": ok_bits,
             "policy": (
@@ -783,19 +804,9 @@ def package_frame_products(
                 "dq.fits/cr_mask.fits keep the raw bits"
             ),
             "masked_noise_value": rms_mod.MASKED_NOISE_VALUE,
-            "4096": "AstroDrizzle driz_cr cosmic ray",
+            "4096": cr_bit_meaning,
             "reference": "instrument DQ flag table (ACS/WFC3 handbooks)",
-            **(
-                {}
-                if driz_cr_run
-                else {
-                    "driz_cr_note": (
-                        "no stack rejection ran: DQ carries no driz_cr "
-                        "cosmic-ray flags; the per-frame CR mask is the only "
-                        "cosmic-ray rejection"
-                    )
-                }
-            ),
+            **({} if driz_cr_run else {"driz_cr_note": cr_note}),
         }
 
     manifest = {

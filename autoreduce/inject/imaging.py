@@ -292,7 +292,9 @@ def inject_into_exposures(
                     input_cps, in_wcs, chip_wcs, sci_hdu.data.shape
                 )
                 overlap = float(model_cps.sum())
-                if overlap <= MIN_OVERLAP_FRACTION * max(input_flux, 1.0):
+                # A fraction of the input flux in its own units, e-/s or Jy:
+                # an absolute floor would skip faint JWST sources.
+                if overlap <= MIN_OVERLAP_FRACTION * input_flux:
                     continue
                 kernel, psf_note = _frame_kernel(hdul, extver, spec, adapter)
                 model_input = convolve_with_psf(model_cps, kernel)

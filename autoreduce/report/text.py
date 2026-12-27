@@ -48,6 +48,8 @@ _IDENTITY_FIELDS = ("name", "ra", "dec", "instrument", "filter_name", "proposal_
 # What each setting does, in a few plain words (the settings tables).
 SETTING_NOTES = {
     "final_scale": "output pixel size (arcsec)",
+    "final_ra": "RA (deg) at the centre of the drizzled grid; None: set by the exposures",
+    "final_dec": "Dec (deg) at the centre of the drizzled grid; None: set by the exposures",
     "recentre": "None: products on RA / Dec as given; light: on the measured lens light",
     "final_pixfrac": "drop size as a fraction of the input pixel",
     "final_kernel": "shape of each drizzled drop",
@@ -184,7 +186,9 @@ def settings_rows(record: Dict) -> Tuple[List[Tuple], List[Tuple]]:
                 is_default = record["cr_method_source"] == "adapter" or value is None
         else:
             is_default = _norm(value) == _norm(default)
-        row = (name, _fmt(value), _fmt(shown_default), SETTING_NOTES.get(name, ""))
+        # A sky position needs its decimals.
+        digits = 9 if name in ("final_ra", "final_dec") else 3
+        row = (name, _fmt(value, digits), _fmt(shown_default), SETTING_NOTES.get(name, ""))
         other_family = name.startswith(_OTHER_FAMILY_PREFIXES) or name in _OTHER_FAMILY_FIELDS
         if not is_default:
             differences.append(row)
@@ -585,6 +589,9 @@ def _drizzle_section(record: Dict) -> List[str]:
             f"sky {kw.get('skymethod')}. Cosmic rays: {d.get('cr_method', 'driz_cr')}"
             f"{' (single exposure: no stack rejection)' if d.get('single_exposure_branch') else ''}."
         )
+        centre = d.get("grid_centre")
+        if centre:
+            lines.append(f"The grid is centred on RA {centre['ra']:.7f}, Dec {centre['dec']:.7f} (`final_ra`, `final_dec`).")
     elif d.get("recipe") or d.get("backend"):
         lines.append(f"Combine: {d.get('recipe') or d.get('backend')}.")
     dq = d.get("dq_bits") or {}

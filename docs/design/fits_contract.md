@@ -154,6 +154,12 @@ declare their frame in two places, and in no third convention:
    angle, east of north, relative to the reference entry). Keck NIRC2 frames
    record both as null, because their header WCS is not trusted.
 
+**The order of `target_pixel`** is `[x, y]`, column then row, counted from 0 in
+the frame's `data.fits` as FITS stores it: the order `astropy.wcs` uses. The
+pixel is `data[y, x]`. This holds for every instrument from `MANIFEST_VERSION`
+7. Keck NIRC2 manifests of version 6 and earlier hold `[y, x]`, so swap the two
+numbers when reading one; HST and JWST manifests have always held `[x, y]`.
+
 The Jacobian is a linear map, so it is for modelling near the target, not
 across the whole cutout. `registration.jacobian_error_px` gives its largest
 error in native pixels, within 3.5" of the target and at the cutout corners.

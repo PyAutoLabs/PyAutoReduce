@@ -798,6 +798,74 @@ def test_reject_crowded_matches_reference_loop():
             ).all(), (n, sep)
 
 
+def test_reject_crowded_matches_all_pairs_with_every_option():
+    """Every option, against the definition written out over all pairs; whole
+    pixels and separations of 5, 13 and 25 put many pairs exactly on the
+    limit, which must not count as close."""
+    from autoreduce.psf.stars import reject_crowded
+
+    def all_pairs(x, y, sep, peak, ratio, neighbour):
+        d2 = (x[:, None] - x[None, :]) ** 2 + (y[:, None] - y[None, :]) ** 2
+        np.fill_diagonal(d2, np.inf)
+        on_limit = int((d2 == sep**2).sum())
+        close = d2 < sep**2
+        if peak is not None and ratio > 0.0:
+            close &= peak[None, :] >= ratio * peak[:, None]
+        if neighbour is not None:
+            close &= neighbour[None, :]
+        return ~close.any(axis=1), on_limit
+
+    rng = np.random.default_rng(11)
+    n_on_limit = 0
+    for trial in range(200):
+        n = int(rng.integers(0, 200))
+        size = int(rng.integers(30, 500))
+        if trial % 2:
+            x, y = rng.integers(0, size, (2, n)).astype(float)
+        else:
+            x, y = rng.uniform(0, size, (2, n))
+        if n:
+            x[0] = np.nan  # close to nothing
+        sep = float(rng.choice([5.0, 13.0, 25.0]))
+        peak = np.round(rng.lognormal(0.0, 2.0, n) * 4.0)  # ties and zeros
+        neighbour = rng.random(n) < 0.5
+        for args in (
+            (None, 0.0, None),
+            (peak, 0.05, None),
+            (None, 0.0, neighbour),
+            (peak, 0.5, neighbour),
+        ):
+            expected, on_limit = all_pairs(x, y, sep, *args)
+            np.testing.assert_array_equal(
+                reject_crowded(
+                    x, y, sep, peak=args[0], neighbour_peak_ratio=args[1], neighbour=args[2]
+                ),
+                expected,
+            )
+        n_on_limit += on_limit
+    assert n_on_limit > 100
+
+
+def test_reject_crowded_memory_does_not_grow_with_every_pair():
+    """A star mosaic that keeps its cosmic rays has ~50,000 sources, for which
+    an n by n comparison needs 41 GB (16 bytes a pair)."""
+    import tracemalloc
+
+    from autoreduce.psf.stars import reject_crowded
+
+    rng = np.random.default_rng(3)
+    n = 3000  # 16 bytes a pair is 144 MB here
+    x, y = rng.uniform(0, 1000, (2, n))
+    reject_crowded(x[:5], y[:5], 25.0)  # imports are not what is measured
+    tracemalloc.start()
+    try:
+        reject_crowded(x, y, 25.0, peak=np.ones(n), neighbour_peak_ratio=0.05)
+        peak_bytes = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak_bytes < 20e6
+
+
 def test_registered_ratios_recovers_known_shift_and_scale():
     from scipy.ndimage import shift as nd_shift
 

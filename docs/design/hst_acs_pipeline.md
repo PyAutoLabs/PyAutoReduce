@@ -127,6 +127,7 @@ checks for that too and stops with `MissingFlatFieldError` (PyAutoReduce#132).
 | `final_wht_type` | `IVM` | inverse-variance weights are what stage 4's noise map needs |
 | `final_pixfrac` | **user-facing dial**, default 0.8 | the literature genuinely disagrees — SLACS V used no drizzle at all (bilinear rectification, see below), SLACS IX MultiDrizzled with an unstated pixfrac, Bayer et al. used pixfrac 1.0, SLACS's WFPC2 additions 0.6 — so pixfrac (with `final_kernel`) is first-class configuration, not a buried default. Smaller pixfrac *reduces* correlated noise (R at s=1: 1.50 @ p=1.0, 1.364 @ p=0.8, 1.25 @ p=0.6) at the cost of coverage uniformity; the pipeline reports the STScI weight-uniformity diagnostic (WHT RMS/median over the cutout, ≲0.2 required; spike measured 0.066 at p=0.8 for 7 exposures) and the resulting R with every reduction, so the choice is auditable per dataset |
 | `final_kernel` | user-facing with `final_pixfrac`, default `square` | SLACS IX used `gaussian`; parity study decides whether matching it matters for the noise/PSF products |
+| `final_ra`, `final_dec` | unset (**user-facing**, both or neither) | puts a chosen sky position, e.g. the lens light, on the centre pixel of the drizzled grid. The pipeline then also sets `final_outnx` / `final_outny`: an odd size that still holds every exposure. AstroDrizzle's two keywords alone leave the position a pixel or so off the centre and slide the grid off the exposures. The mosaic grows with the position's distance from the middle of the exposures. `reduction.json` records the centre, and the offset measured through the output WCS, as `drizzle.grid_centre`. The gain is small: on slacs1430 it moved the central chi-squared from 1.54 to 1.33 and no mass parameter. `data.fits` is still cut around `ra` / `dec` |
 | `final_units` | `cps` (e-/s) | counts/s + `EXPTIME` in provenance keeps the Poisson term computable while matching how the existing datasets are modeled — confirmed against SLACS parity |
 
 Undrizzled artifacts (`_single_sci`, masks) stay in the transient cache; only
@@ -776,7 +777,10 @@ Design decisions:
   verdict per dataset.
 - **Caveats recorded in the manifest** — single-exposure reductions carry no
   driz_cr flags (`driz_cr_run: false` + note: the deepCR mask is then the
-  only CR rejection); re-runs clear `frames/` first so a smaller exposure
+  only CR rejection). A `cr_method="deepcr"` reduction also records
+  `driz_cr_run: false`, and its note says that DQ bit 4096 holds the per-frame
+  deepCR masks (manifests before `MANIFEST_VERSION` 7 record `true` there).
+  Re-runs clear `frames/` first so a smaller exposure
   set leaves no orphan chip directories.
 
 - **Per-frame PSF, library route (PyAutoReduce#138)** — with

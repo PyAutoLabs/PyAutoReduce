@@ -349,6 +349,89 @@ def test_match_candidates_measures_a_bulk_offset():
     assert ci0.size == 0
 
 
+def _match_all_pairs(cand_xy, gaia_xy, radius, search_radius=None, min_pairs=3):
+    """The original match, which held every distance, and how many ties, pairs
+    exactly at a radius and shared candidates it met."""
+    info = {"offset_pix": [0.0, 0.0], "offset_pairs": 0}
+    if len(cand_xy) == 0 or len(gaia_xy) == 0:
+        return np.zeros(0, int), np.zeros(0, int), info, (0, 0, 0)
+
+    def nearest(g):
+        d = np.hypot(cand_xy[:, None, 0] - g[None, :, 0], cand_xy[:, None, 1] - g[None, :, 1])
+        j = np.argmin(d, axis=0)  # the first candidate of a tie
+        d_min = d[j, np.arange(len(g))]
+        return j, d_min, int(((d == d_min).sum(axis=0) > 1).sum())
+
+    g, on_limit = gaia_xy, 0
+    if search_radius:
+        j, d, _ = nearest(g)
+        ok = d < search_radius
+        on_limit += int((d == search_radius).sum())
+        if ok.sum() >= min_pairs:
+            off = np.median(cand_xy[j[ok]] - g[ok], axis=0)
+            g = g + off
+            info = {"offset_pix": off.tolist(), "offset_pairs": int(ok.sum())}
+    j, d, n_tied = nearest(g)
+    on_limit += int((d == radius).sum())
+    gi = np.flatnonzero(d < radius)
+    ci = j[gi]
+    seen, keep = set(), []
+    for k in np.argsort(d[gi]):
+        if ci[k] not in seen:
+            seen.add(ci[k])
+            keep.append(k)
+    keep = np.sort(np.asarray(keep, dtype=int))
+    return ci[keep], gi[keep], info, (n_tied, on_limit, len(gi) - len(keep))
+
+
+def test_match_candidates_is_the_match_over_all_pairs():
+    """Identical to the last bit on random catalogues. Whole-pixel positions
+    give candidates at equal distances from a star, stars which share a
+    candidate and pairs exactly at the radius, which do not match."""
+    rng = np.random.default_rng(5)
+    n_special = np.zeros(3, int)
+    for trial in range(300):
+        size = int(rng.integers(10, 80))
+        cand = rng.uniform(0, size, (int(rng.integers(0, 60)), 2))
+        gaia = rng.uniform(0, size, (int(rng.integers(0, 25)), 2))
+        if trial % 3:
+            cand, gaia = np.round(cand), np.round(gaia)
+        radius = float(rng.choice([1.0, 2.0, 5.0, 7.3]))
+        search = [None, 5.0, 13.0][int(rng.integers(3))]
+        ci, gi, info = si.match_candidates(cand, gaia, radius, search_radius_pix=search)
+        ci0, gi0, info0, special = _match_all_pairs(cand, gaia, radius, search)
+        assert ci.tolist() == ci0.tolist() and gi.tolist() == gi0.tolist(), trial
+        assert info == info0, trial
+        n_special += special
+    assert (n_special > 50).all(), n_special
+
+
+def test_match_candidates_ignores_non_finite_positions():
+    cand = np.array([[np.nan, 5.0], [10.0, 10.0], [np.inf, 30.0], [30.0, 30.0]])
+    gaia = np.array([[10.5, 10.0], [np.nan, np.nan], [30.0, 30.5]])
+    ci, gi, info = si.match_candidates(cand, gaia, 1.5, search_radius_pix=2.0, min_pairs_for_offset=2)
+    assert ci.tolist() == [1, 3] and gi.tolist() == [0, 2]
+    assert info == {"offset_pix": [-0.25, -0.25], "offset_pairs": 2}
+    ci, gi, _ = si.match_candidates(np.full((2, 2), np.nan), gaia, 1.5)
+    assert ci.size == gi.size == 0
+
+
+def test_match_candidates_does_not_hold_every_distance():
+    """All 10,000 x 1,000 distances would take 80 MB."""
+    import tracemalloc
+
+    rng = np.random.default_rng(6)
+    cand, gaia = rng.uniform(0, 4000, (10_000, 2)), rng.uniform(0, 4000, (1_000, 2))
+    si.match_candidates(cand[:5], gaia[:5], 1.5)  # imports
+    tracemalloc.start()
+    try:
+        si.match_candidates(cand, gaia, 1.5, search_radius_pix=20.0)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 10e6
+
+
 def test_proper_motion_is_propagated_to_the_epoch():
     w = _wcs()
     t = _gaia_table(w, [(300.0, 300.0)])

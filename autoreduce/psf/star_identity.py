@@ -343,6 +343,10 @@ def match_candidates(
     Each candidate is then matched to its nearest Gaia position within
     ``radius_pix``, one candidate per Gaia source (the nearest).
 
+    Only the nearest candidates are held in memory, not every distance: a
+    mosaic that keeps its cosmic rays (``psf_star_pass="no_cr"``) has tens of
+    thousands of candidates.
+
     Returns ``(cand_index, gaia_index, info)`` for the matched pairs.
     """
     cand_xy = np.asarray(cand_xy, dtype=float).reshape(-1, 2)
@@ -351,29 +355,43 @@ def match_candidates(
     if len(cand_xy) == 0 or len(gaia_xy) == 0:
         return np.zeros(0, int), np.zeros(0, int), info
 
-    def nearest(g):
-        d = np.hypot(
-            cand_xy[:, None, 0] - g[None, :, 0], cand_xy[:, None, 1] - g[None, :, 1]
-        )
-        return d
+    from scipy.spatial import cKDTree
 
-    g = gaia_xy.copy()
+    # A non-finite position is close to nothing.
+    finite = np.flatnonzero(np.isfinite(cand_xy).all(axis=1))
+    tree = cKDTree(cand_xy[finite])
+
+    def nearest(g, radius):
+        """
+        Indices of the Gaia positions ``g`` with a candidate closer than
+        ``radius``, of the nearest candidate of each (the first of a tie) and
+        their distances.
+        """
+        gi = np.flatnonzero(np.isfinite(g).all(axis=1))
+        d, j = tree.query(g[gi], k=2)
+        found = np.isfinite(d[:, 0])  # False only without finite candidates
+        gi, d, j = gi[found], d[found], j[found]
+        ci = finite[j[:, 0]]
+        # The tree rounds its distances differently from `np.hypot`, which decides:
+        # with two candidates (almost) equally near, compare every distance.
+        for k in np.flatnonzero(d[:, 1] <= d[:, 0] * (1.0 + 1.0e-9)):
+            gx, gy = g[gi[k]]
+            ci[k] = finite[np.argmin(np.hypot(cand_xy[finite, 0] - gx, cand_xy[finite, 1] - gy))]
+        d = np.hypot(cand_xy[ci, 0] - g[gi, 0], cand_xy[ci, 1] - g[gi, 1])
+        ok = d < radius
+        return ci[ok], gi[ok], d[ok]
+
+    g = gaia_xy
     if search_radius_pix:
-        d = nearest(g)
-        j = np.argmin(d, axis=0)  # nearest candidate per Gaia source
-        ok = d[j, np.arange(len(g))] < search_radius_pix
-        if ok.sum() >= min_pairs_for_offset:
-            off = np.median(cand_xy[j[ok]] - g[ok], axis=0)
+        ci, gi, _ = nearest(g, search_radius_pix)
+        if len(gi) >= min_pairs_for_offset:
+            off = np.median(cand_xy[ci] - g[gi], axis=0)
             g = g + off
-            info = {"offset_pix": [float(off[0]), float(off[1])], "offset_pairs": int(ok.sum())}
-    d = nearest(g)
-    j = np.argmin(d, axis=0)
-    ok = d[j, np.arange(len(g))] < radius_pix
-    gi = np.flatnonzero(ok)
-    ci = j[ok]
+            info = {"offset_pix": [float(off[0]), float(off[1])], "offset_pairs": int(len(gi))}
+    ci, gi, d = nearest(g, radius_pix)
     # One Gaia source per candidate: keep the nearest when two Gaia sources
     # share a candidate.
-    order = np.argsort(d[ci, gi])
+    order = np.argsort(d)
     seen, keep = set(), []
     for k in order:
         if ci[k] not in seen:

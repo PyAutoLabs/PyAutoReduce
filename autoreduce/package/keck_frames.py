@@ -275,9 +275,10 @@ def package_keck_frame_products(
                 "sky_subtracted_e": float(header["SKYLEV"]),
                 "unit_conversion": "e- / (ITIME x COADDS)",
                 "data_units": "ELECTRONS/S",
+                # [x, y], as the HST and JWST frames; `centre` is (y, x).
                 "target_pixel": [
-                    centre[0] - stamp_origin[0],
                     centre[1] - stamp_origin[1],
+                    centre[0] - stamp_origin[0],
                 ],
                 # From the linear map, which needs a trusted WCS.
                 "pixel_scales_arcsec": None,

@@ -56,7 +56,9 @@ from ..noise import rms as rms_mod
 from ..target import TargetSpec
 from . import cosmic_rays as cr_mod
 
-MANIFEST_VERSION = 6
+# 7: Keck frames record target_pixel as [x, y] like the others; up to 6 they
+# recorded [y, x].
+MANIFEST_VERSION = 7
 
 # The Jacobian's error is recorded within this radius of the target (the usual
 # size of a lens-modelling mask) and at the cutout corners.

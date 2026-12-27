@@ -753,7 +753,7 @@ class TestLocalJacobian:
             hdul.writeto(paths[-1])
         _run(tmp_path, paths)
         manifest = _manifest(tmp_path)
-        assert manifest["version"] == 6 and "jacobian_note" in manifest
+        assert manifest["version"] == 7 and "jacobian_note" in manifest
         assert "not for loading" in manifest["native_scale_note"]
         assert "skewed" in manifest["pixel_scales_note"]
         for e in manifest["frames"]:
@@ -1122,7 +1122,7 @@ class TestJwstFrames:
         assert fragment["cr_method"]["model"] is None
         manifest = _manifest(tmp_path)
         assert manifest["source"].startswith("image3 _crf")
-        assert manifest["version"] == 6
+        assert manifest["version"] == 7
 
     def test_mjy_sr_peak_max_is_none(self):
         from autoreduce.psf.frame_epsf import _native_peak_max
@@ -1320,7 +1320,13 @@ class TestKeckFrames:
         return path
 
     def _run_keck(
-        self, tmp_path, spike=None, psf_frames=(), psf_mjds=(), psf_record=None
+        self,
+        tmp_path,
+        spike=None,
+        psf_frames=(),
+        psf_mjds=(),
+        psf_record=None,
+        target_offset=(0.0, 0.0),
     ):
         from astropy.io import fits
         from astropy.wcs import WCS
@@ -1343,7 +1349,9 @@ class TestKeckFrames:
         wcs = WCS(naxis=2)
         wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
         wcs.wcs.crval = [RA, DEC]
-        wcs.wcs.crpix = [cx + 1.0, cy + 1.0]
+        # The blob is the target, unless target_offset moves the target
+        # (dy, dx) pixels off it.
+        wcs.wcs.crpix = [cx + 1.0 + target_offset[1], cy + 1.0 + target_offset[0]]
         scale_deg = 0.009942 / 3600.0
         wcs.wcs.cd = [[-scale_deg, 0.0], [0.0, scale_deg]]
         hdr = wcs.to_header()
@@ -1406,6 +1414,24 @@ class TestKeckFrames:
             assert abs(peak[0] - 25) <= 1 and abs(peak[1] - 25) <= 1
             # cps conversion: ~3000 e- / 60 s at the blob peak
             assert data[peak] == pytest.approx(50.0, rel=0.06)
+
+    def test_target_pixel_is_x_then_y(self, tmp_path):
+        from astropy.io import fits
+
+        # Off the blob by a different amount in each axis, whole and
+        # fractional, so a swapped pair fails.
+        dy, dx = 4.3, -7.1
+        self._run_keck(tmp_path, target_offset=(dy, dx))
+        manifest = _manifest(tmp_path)
+        for e in manifest["frames"]:
+            data = fits.getdata(tmp_path / "out" / "frames" / e["dir"] / "data.fits")
+            yy, xx = np.mgrid[0 : data.shape[0], 0 : data.shape[1]]
+            core = np.where(data > 0.1 * data.max(), data, 0.0).astype(float)
+            blob_y = (yy * core).sum() / core.sum()
+            blob_x = (xx * core).sum() / core.sum()
+            assert e["target_pixel"][0] == pytest.approx(blob_x + dx, abs=0.05)
+            assert e["target_pixel"][1] == pytest.approx(blob_y + dy, abs=0.05)
+        assert manifest["version"] == 7  # the version that changed the order
 
     def test_outlier_pass_flags_cr(self, tmp_path):
         from astropy.io import fits

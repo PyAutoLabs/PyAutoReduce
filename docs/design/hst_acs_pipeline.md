@@ -776,7 +776,10 @@ Design decisions:
   verdict per dataset.
 - **Caveats recorded in the manifest** — single-exposure reductions carry no
   driz_cr flags (`driz_cr_run: false` + note: the deepCR mask is then the
-  only CR rejection); re-runs clear `frames/` first so a smaller exposure
+  only CR rejection). A `cr_method="deepcr"` reduction also records
+  `driz_cr_run: false`, and its note says that DQ bit 4096 holds the per-frame
+  deepCR masks (manifests before `MANIFEST_VERSION` 7 record `true` there).
+  Re-runs clear `frames/` first so a smaller exposure
   set leaves no orphan chip directories.
 
 - **Per-frame PSF, library route (PyAutoReduce#138)** — with

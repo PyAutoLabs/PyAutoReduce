@@ -91,6 +91,7 @@ class _StageContext:
             if self.record.get("final_scale_source") is None:
                 self.record["final_scale_source"] = scale_source
             self.spec = self.spec.resolve_psf_backend(self.adapter)[0]
+            self.spec = self.spec.resolve_cr_method(self.adapter)[0]
 
 
 def _acquire_koa(ctx: _StageContext) -> None:
@@ -1092,10 +1093,9 @@ def _package_frames(ctx: _StageContext) -> None:
         ctx.record["package"]["products"].append("frames/manifest.json")
         return
     exposures = ctx.exposures
-    driz_cr_run = (
-        not ctx.record["drizzle"]["single_exposure_branch"]
-        and ctx.spec.cr_method != "none"
-    )
+    multi = not ctx.record["drizzle"]["single_exposure_branch"]
+    # Only "driz_cr" rejects against the stack (drizzle_kwargs_for).
+    driz_cr_run = multi and ctx.spec.cr_method == "driz_cr"
     if ctx.adapter.observatory == "jwst":
         # The _crf products are the JWST analogue of driz_cr-flagged _flc
         # files: image3's outlier flags (DO_NOT_USE) and tweakreg-updated
@@ -1110,12 +1110,15 @@ def _package_frames(ctx: _StageContext) -> None:
                 "_cal products — no _crf captured, stack outlier flags and "
                 "tweakreg WCS updates absent"
             )
-    else:
+    elif driz_cr_run:
+        source_note = "driz_cr-flagged _flc/_flt exposures (flags in place)"
+    elif multi and ctx.spec.cr_method == "deepcr":
         source_note = (
-            "driz_cr-flagged _flc/_flt exposures (flags in place)"
-            if driz_cr_run
-            else "_flc/_flt exposures (no stack rejection ran, so no driz_cr flags)"
+            "_flc/_flt exposures with per-frame deepCR cosmic-ray flags in DQ "
+            "(no stack rejection ran)"
         )
+    else:
+        source_note = "_flc/_flt exposures (no stack rejection ran, so no driz_cr flags)"
     fragment = frames_mod.package_frame_products(
         exposures,
         ctx.spec,

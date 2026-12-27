@@ -369,6 +369,26 @@ class TestFrameProducts:
         assert manifest["driz_cr_run"] is False
         assert "driz_cr_note" in manifest["dq_semantics"]
 
+    def test_deepcr_reduction_describes_its_dq_bit(self, no_cr, tmp_path):
+        from astropy.io import fits
+
+        exposures = []
+        for root in ("j8pu42v1q", "j8pu42v2q"):
+            exposures.append(_write_exposure(tmp_path, name=f"{root}_flc.fits"))
+            fits.setval(exposures[-1], "ROOTNAME", value=root)
+        spec = _spec(cr_method="deepcr")
+        fragment = _run(tmp_path, exposures, spec=spec, driz_cr_run=False)
+        manifest = _manifest(tmp_path)
+        assert fragment["driz_cr_run"] is False and manifest["driz_cr_run"] is False
+        semantics = manifest["dq_semantics"]
+        assert "deepCR" in semantics["4096"]
+        assert "per-frame deepCR masks" in semantics["driz_cr_note"]
+        # One exposure: combine wrote no masks into the DQ bit.
+        _run(tmp_path, exposures[:1], spec=spec, driz_cr_run=False)
+        semantics = _manifest(tmp_path)["dq_semantics"]
+        assert semantics["4096"] == "AstroDrizzle driz_cr cosmic ray"
+        assert "carries no driz_cr" in semantics["driz_cr_note"]
+
     def test_rerun_clears_stale_frame_dirs(self, no_cr, tmp_path):
         exposure = _write_exposure(tmp_path)
         _run(tmp_path, [exposure])
@@ -397,7 +417,9 @@ class TestCosmicRays:
 
 
 class TestPipelinePlumbing:
-    def _run_pipeline(self, monkeypatch, tmp_path, frame_products):
+    def _run_pipeline(
+        self, monkeypatch, tmp_path, frame_products, single=False, **spec_kwargs
+    ):
         from autoreduce import pipeline as pipeline_mod
 
         order = []
@@ -415,7 +437,7 @@ class TestPipelinePlumbing:
 
         def fake_combine(ctx):
             order.append("combine")
-            ctx.record["drizzle"] = {"single_exposure_branch": False}
+            ctx.record["drizzle"] = {"single_exposure_branch": single}
             return np.ones((5, 5)), {}, np.ones((5, 5)), 100.0
 
         monkeypatch.setattr(pipeline_mod, "_combine", fake_combine)
@@ -451,12 +473,18 @@ class TestPipelinePlumbing:
             library_models=None,
         ):
             order.append("frames")
-            return {"n_chips_written": 2, "driz_cr_run": driz_cr_run}
+            return {
+                "n_chips_written": 2,
+                "driz_cr_run": driz_cr_run,
+                "source_note": source_note,
+            }
 
         monkeypatch.setattr(
             pipeline_mod.frames_mod, "package_frame_products", fake_frames
         )
-        spec = TargetSpec(name="t", ra=RA, dec=DEC, frame_products=frame_products)
+        spec = TargetSpec(
+            name="t", ra=RA, dec=DEC, frame_products=frame_products, **spec_kwargs
+        )
         record = pipeline_mod.reduce_target(
             spec, cache_root=tmp_path / "cache", output_root=tmp_path / "out"
         )
@@ -478,6 +506,40 @@ class TestPipelinePlumbing:
         assert record["frames"]["n_chips_written"] == 2
         assert record["frames"]["driz_cr_run"] is True
         assert "frames/manifest.json" in record["package"]["products"]
+
+    @pytest.mark.parametrize(
+        "spec_kwargs, single, run, note",
+        [
+            ({}, False, True, "driz_cr-flagged _flc/_flt exposures (flags in place)"),
+            ({}, True, False, "no driz_cr flags"),
+            ({"cr_method": "deepcr"}, False, False, "per-frame deepCR"),
+            ({"cr_method": "deepcr"}, True, False, "no driz_cr flags"),
+            ({"instrument": "wfc3_ir"}, False, False, "no driz_cr flags"),
+        ],
+    )
+    def test_stack_rejection_is_recorded_only_when_it_ran(
+        self, monkeypatch, tmp_path, spec_kwargs, single, run, note
+    ):
+        _, record = self._run_pipeline(
+            monkeypatch, tmp_path, frame_products=True, single=single, **spec_kwargs
+        )
+        assert record["frames"]["driz_cr_run"] is run
+        assert note in record["frames"]["source_note"]
+
+    @pytest.mark.parametrize(
+        "instrument, method", [("wfc3_ir", "none"), ("acs_wfc", "driz_cr")]
+    )
+    def test_stage_context_resolves_cr_method(self, tmp_path, instrument, method):
+        from autoreduce import pipeline as pipeline_mod
+
+        ctx = pipeline_mod._StageContext(
+            spec=TargetSpec(name="t", ra=RA, dec=DEC, instrument=instrument),
+            adapter=instruments.get(instrument),
+            cache=None,
+            out_dir=tmp_path,
+            work_dir=tmp_path,
+        )
+        assert ctx.spec.cr_method == method
 
     def test_non_hst_flag_is_loud_before_any_stage(self, tmp_path):
         from autoreduce import pipeline as pipeline_mod

@@ -1253,6 +1253,11 @@ def reduce_target(
             f"cr_method={spec.cr_method!r} supports the HST astrodrizzle "
             f"path only (instrument {spec.instrument!r})"
         )
+    if spec.final_ra is not None and backend != "astrodrizzle":
+        raise ValueError(
+            "final_ra / final_dec support the HST astrodrizzle path only "
+            f"(instrument {spec.instrument!r})"
+        )
     if spec.cr_method == "none" and not getattr(adapter, "up_the_ramp", False):
         raise ValueError(
             "cr_method='none' needs a detector whose calibration rejects cosmic "

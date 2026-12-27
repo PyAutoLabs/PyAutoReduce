@@ -831,6 +831,7 @@ def drizzle_library_psf(exposures, spec, adapter, sci_header, models_for: Callab
     if not records:
         raise RuntimeError("the target falls on no exposure chip; no library PSF can be rendered")
     kwargs = combine_mod.star_pass_kwargs_for(spec, adapter, len(copies))
+    kwargs.update(combine_mod.grid_size_kwargs(kwargs, copies))
     # The IVM sky term is the sky the science IVM used; a blank frame's sky is
     # never re-measured (see the docstring).
     kwargs["skysub"] = False

@@ -56,6 +56,12 @@ class TargetSpec:
     final_scale: Optional[float] = None
     final_pixfrac: float = 0.8
     final_kernel: str = "square"
+    # Sky position (degrees) put on the centre pixel of the drizzled grid, e.g.
+    # the lens light (HST AstroDrizzle path; set both or neither). None: the
+    # grid's position follows the exposures' footprint, as AstroDrizzle's own
+    # default does. data.fits is still cut around ra / dec.
+    final_ra: Optional[float] = None
+    final_dec: Optional[float] = None
 
     # Noise-map calibration, HST AstroDrizzle path (design doc stage 4,
     # autoreduce/noise/rms.py). "empirical" scales the weight-map term
@@ -236,6 +242,15 @@ class TargetSpec:
             )
         if not 0.0 < self.final_pixfrac <= 1.0:
             raise ValueError(f"final_pixfrac must be in (0, 1]: {self.final_pixfrac}")
+        if (self.final_ra is None) != (self.final_dec is None):
+            raise ValueError(
+                "final_ra and final_dec must be set together: "
+                f"final_ra={self.final_ra}, final_dec={self.final_dec}"
+            )
+        if self.final_ra is not None and not -360.0 <= self.final_ra <= 360.0:
+            raise ValueError(f"final_ra out of range: {self.final_ra}")
+        if self.final_dec is not None and not -90.0 <= self.final_dec <= 90.0:
+            raise ValueError(f"final_dec out of range: {self.final_dec}")
         for bits_name in ("final_bits", "driz_sep_bits"):
             bits = getattr(self, bits_name)
             if bits is not None and (not isinstance(bits, int) or bits < 0):

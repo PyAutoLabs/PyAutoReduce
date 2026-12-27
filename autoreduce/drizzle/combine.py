@@ -45,6 +45,9 @@ def drizzle_kwargs_for(spec: TargetSpec, adapter: InstrumentAdapter, n_exposures
         median=multi,
         blot=multi,
     )
+    if spec.final_ra is not None:
+        # Needs grid_size_kwargs as well, which reads the exposures.
+        kwargs.update(final_ra=spec.final_ra, final_dec=spec.final_dec)
     # Which DQ bits count as good (issue #65). Precedence: TargetSpec
     # override > adapter's MDRIZTAB-derived table > emit nothing (the
     # non-AstroDrizzle backends, which have no such keyword). The keys are
@@ -70,6 +73,83 @@ def drizzle_kwargs_for(spec: TargetSpec, adapter: InstrumentAdapter, n_exposures
         # stays on purpose: it clears CR flags an earlier drizzle left in DQ.
         kwargs.update(driz_cr=False, median=False, blot=False)
     return kwargs
+
+
+def grid_size_kwargs(kwargs: Dict, exposures: List[Path]) -> Dict:
+    """
+    ``final_outnx`` / ``final_outny`` for a grid centred on ``final_ra`` /
+    ``final_dec``; empty when ``kwargs`` holds no centre.
+
+    On their own, AstroDrizzle's ``final_ra`` / ``final_dec`` only move the
+    reference value of the default grid. The position then sits a pixel or
+    so from the grid's centre, at any pixel phase, and the grid slides off the
+    exposures by the size of the move. With a size given, the reference pixel is the
+    centre. An odd size makes that the middle of a pixel, and this one reaches
+    the furthest exposure edge in each axis, so no exposure is cut.
+    """
+    if "final_ra" not in kwargs:
+        return {}
+    import warnings
+
+    from astropy.io import fits
+    from astropy.wcs import WCS, FITSFixedWarning
+
+    ra, dec = kwargs["final_ra"], kwargs["final_dec"]
+    scale_deg = kwargs["final_scale"] / 3600.0
+    grid = WCS(naxis=2)
+    grid.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    grid.wcs.crval = [ra, dec]
+    grid.wcs.crpix = [1.0, 1.0]
+    grid.wcs.cdelt = [-scale_deg, scale_deg]
+
+    offsets = []  # (x, y) output pixels from the centre to each chip's edges
+    for path in exposures:
+        with fits.open(path) as hdul, warnings.catch_warnings():
+            warnings.simplefilter("ignore", FITSFixedWarning)
+            for hdu in hdul:
+                if hdu.name != "SCI":
+                    continue
+                ny, nx = hdu.shape
+                # Points along each edge, not the corners alone: distortion
+                # bows the edges outwards.
+                xs, ys = np.linspace(-0.5, nx - 0.5, 17), np.linspace(-0.5, ny - 0.5, 17)
+                edges = np.concatenate(
+                    [[(x, y) for x in xs for y in (ys[0], ys[-1])],
+                     [(x, y) for y in ys for x in (xs[0], xs[-1])]]
+                )
+                sky = WCS(hdu.header, fobj=hdul, naxis=2).all_pix2world(edges, 0)
+                offsets.append(grid.wcs_world2pix(sky, 0))
+    offsets = np.concatenate(offsets)
+    low, high = offsets.min(axis=0), offsets.max(axis=0)
+    if not ((low < 0.0) & (high > 0.0)).all():
+        raise ValueError(
+            f"final_ra={ra}, final_dec={dec} is outside the area the exposures cover"
+        )
+    half = np.ceil(np.maximum(-low, high)).astype(int) + 1
+    return {"final_outnx": int(2 * half[0] + 1), "final_outny": int(2 * half[1] + 1)}
+
+
+def grid_centre_record(kwargs: Dict, header) -> Dict:
+    """
+    Where the drizzled mosaic holds ``final_ra`` / ``final_dec``, measured
+    through its own WCS: the grid's (y, x) shape and the position's (y, x)
+    offset from the grid's centre in output pixels.
+    """
+    from astropy.wcs import WCS
+
+    ny, nx = int(header["NAXIS2"]), int(header["NAXIS1"])
+    x, y = WCS(header).celestial.world_to_pixel_values(
+        kwargs["final_ra"], kwargs["final_dec"]
+    )
+    return {
+        "ra": kwargs["final_ra"],
+        "dec": kwargs["final_dec"],
+        "grid_shape": [ny, nx],
+        "offset_from_centre_px_yx": [
+            float(y) - (ny - 1) / 2.0,
+            float(x) - (nx - 1) / 2.0,
+        ],
+    }
 
 
 def dq_bits_provenance(
@@ -209,6 +289,7 @@ def combine(
     if len(exposures) > 1 and spec.cr_method == "deepcr":
         per_frame_cr = apply_per_frame_cr_masks(exposures, adapter)
     kwargs = drizzle_kwargs_for(spec, adapter, len(exposures))
+    kwargs.update(grid_size_kwargs(kwargs, exposures))
     with sky_check.capture_ivm_sky() as ivm_sky:
         output_dir, log_lines = _run_astrodrizzle(
             exposures, output_name, output_dir, kwargs, astrodrizzle.AstroDrizzle
@@ -241,6 +322,8 @@ def combine(
     }
     if per_frame_cr is not None:
         tail["per_frame_cr"] = per_frame_cr
+    if "final_ra" in kwargs:
+        tail["grid_centre"] = grid_centre_record(kwargs, fits.getheader(sci))
     provenance = combine_provenance(
         spec,
         adapter,
@@ -278,6 +361,7 @@ def combine_star_pass(
 
     output_name = f"{spec.name}_{spec.filter_name}_starpass".lower()
     kwargs = star_pass_kwargs_for(spec, adapter, len(exposures))
+    kwargs.update(grid_size_kwargs(kwargs, exposures))
     output_dir, log_lines = _run_astrodrizzle(
         exposures, output_name, output_dir, kwargs
     )

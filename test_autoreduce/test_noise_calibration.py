@@ -7,6 +7,7 @@ factor k. Every expected number is exact for that kernel, so the estimator
 is tested against truth, not against a previous run.
 """
 
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -131,6 +132,16 @@ class TestMeasureBackgroundScale:
             sci, wht, (500, 500), PIXEL_SCALE, source_mask=_no_sources(sci.shape)
         )
         assert unmasked["background_scale"] > 1.2  # sources would inflate k
+
+    def test_field_without_sources_masks_only_invalid_pixels(self):
+        """Finding no source is a result the mask itself reports, not a warning."""
+        sci, _, _ = _field(1.12, shape=(60, 60), seed=1)
+        valid = np.ones(sci.shape, bool)
+        valid[:10] = False
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            mask = blank_sky_mask(sci, valid)
+        np.testing.assert_array_equal(mask, ~valid)
 
     def test_target_circle_and_shallow_blocks_excluded(self):
         sci, wht, _ = _field(1.12)

@@ -43,6 +43,7 @@ The earlier spike reading ("legacy applies R") is withdrawn; see the parity
 appendix of docs/design/hst_acs_pipeline.md.
 """
 
+import warnings
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -286,9 +287,15 @@ def blank_sky_mask(
     correlation 0.48, thresholding at 0.75 x raw sigma masked 75% of blocks
     and read k 6% low; 3 x smoothed sigma reads it within about 1% at
     correlation 0.2 and 0.48, with and without injected faint galaxies.
+
+    A field with no source above the threshold is an expected result (a short
+    exposure, a sparse field): the mask is then only the invalid pixels, which
+    is how the caller sees it, so photutils' own no-detections warning is
+    suppressed here.
     """
     from astropy.stats import sigma_clipped_stats
     from photutils.segmentation import detect_sources
+    from photutils.utils.exceptions import NoDetectionsWarning
     from scipy import ndimage
 
     if not valid.any():
@@ -301,7 +308,9 @@ def blank_sky_mask(
     with np.errstate(divide="ignore", invalid="ignore"):
         smoothed = np.where(den > 0.0, num / den, 0.0)
     _, _, smoothed_std = sigma_clipped_stats(smoothed[valid], sigma=3.0, maxiters=10)
-    seg = detect_sources(smoothed, n_sigma * smoothed_std, n_pixels, mask=~valid)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", NoDetectionsWarning)
+        seg = detect_sources(smoothed, n_sigma * smoothed_std, n_pixels, mask=~valid)
     sources = np.zeros(sci.shape, bool) if seg is None else seg.data > 0
     if dilate_pix > 0:
         sources = ndimage.binary_dilation(sources, iterations=dilate_pix)
